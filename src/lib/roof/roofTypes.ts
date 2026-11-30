@@ -155,19 +155,43 @@ export function clampRoofNumber(key: RoofNumericKey, value: number): number {
   return ROOF_INTEGER_KEYS.has(key) ? Math.round(clamped) : Math.round(clamped * 100) / 100
 }
 
-/** 按旧版配色生成十一个构件的默认材质 */
-function roofParts(deck: string, wall: string, metal: string, glass: string): Record<RoofPartKey, PartMaterialConfig> {
+/**
+ * 屋顶墙体统一米白花岗岩基色：
+ * 檐口、女儿墙、机房、设备平台共用同一石材；颗粒与板缝由程序化贴图提供，
+ * 这里只留基色，面板调色仍可在此基础上染色。
+ */
+const ROOF_GRANITE_COLOR = '#f2efe8'
+
+/**
+ * 光伏板：深蓝黑单晶硅电池片，颜色偏暗、高光强；
+ * 电池片格线与银色外框分别由程序化贴图与 `silverMetal` 构件提供。
+ */
+const SOLAR_CELL_COLOR = '#111820'
+
+/** 银色金属件：阳极氧化铝 / 不锈钢，用于光伏支架与不锈钢水箱外壳 */
+const SILVER_METAL_COLOR = '#b6bbc0'
+
+/**
+ * 白色漆面件：冷却塔等玻璃钢 / 喷涂钢构件。
+ * 颜色接近纯白，金属度为 0，粗糙度中等偏高——漆面有柔和高光但不像金属那样出强反射。
+ */
+const WHITE_PAINT_COLOR = '#e8eae6'
+
+/** 按旧版配色生成十三个构件的默认材质 */
+function roofParts(deck: string, metal: string, glass: string): Record<RoofPartKey, PartMaterialConfig> {
   return {
     deck: makePartMaterial(deck, 0.86, 0.05),
-    cornice: makePartMaterial(wall, 0.72, 0.06),
-    parapet: makePartMaterial(wall, 0.72, 0.06),
+    cornice: makePartMaterial(ROOF_GRANITE_COLOR, 0.7, 0.04),
+    parapet: makePartMaterial(ROOF_GRANITE_COLOR, 0.7, 0.04),
     crown: makePartMaterial(metal, 0.4, 0.55),
-    penthouse: makePartMaterial(wall, 0.72, 0.06),
+    penthouse: makePartMaterial(ROOF_GRANITE_COLOR, 0.7, 0.04),
     skylight: makePartMaterial(glass, 0.16, 0.4),
     skylightFrame: makePartMaterial(metal, 0.4, 0.55),
     equipment: makePartMaterial(metal, 0.4, 0.55),
-    solar: makePartMaterial(glass, 0.16, 0.4),
-    zonePad: makePartMaterial(wall, 0.72, 0.06),
+    solar: makePartMaterial(SOLAR_CELL_COLOR, 0.16, 0.45),
+    silverMetal: makePartMaterial(SILVER_METAL_COLOR, 0.3, 0.95),
+    paintedWhite: makePartMaterial(WHITE_PAINT_COLOR, 0.4, 0.03),
+    zonePad: makePartMaterial(ROOF_GRANITE_COLOR, 0.74, 0.03),
     infrastructure: makePartMaterial(metal, 0.4, 0.55),
   }
 }
@@ -200,7 +224,7 @@ export const ROOF_PRESETS: Record<RoofType, RoofConfig> = {
     mechZoneRatio: 0.56,
     solarZoneQuota: 0.3,
     frontFace: null,
-    parts: roofParts('#4a4d50', '#c9c6bf', '#3b3d3e', '#31423d'),
+    parts: roofParts('#4a4d50', '#3b3d3e', '#31423d'),
     seed: 13,
   },
   lattice: {
@@ -228,7 +252,7 @@ export const ROOF_PRESETS: Record<RoofType, RoofConfig> = {
     mechZoneRatio: 0.56,
     solarZoneQuota: 0.3,
     frontFace: null,
-    parts: roofParts('#3f4245', '#cac7c0', '#33353a', '#2e3f3a'),
+    parts: roofParts('#3f4245', '#33353a', '#2e3f3a'),
     seed: 29,
   },
   oval_rim: {
@@ -256,7 +280,7 @@ export const ROOF_PRESETS: Record<RoofType, RoofConfig> = {
     mechZoneRatio: 0.56,
     solarZoneQuota: 0.3,
     frontFace: null,
-    parts: roofParts('#42464a', '#d5d2cb', '#3a3c40', '#334740'),
+    parts: roofParts('#42464a', '#3a3c40', '#334740'),
     seed: 43,
   },
   penthouse: {
@@ -285,7 +309,7 @@ export const ROOF_PRESETS: Record<RoofType, RoofConfig> = {
     mechZoneRatio: 0.56,
     solarZoneQuota: 0.3,
     frontFace: null,
-    parts: roofParts('#494b4e', '#cfccc4', '#3f4144', '#2c3d38'),
+    parts: roofParts('#494b4e', '#3f4144', '#2c3d38'),
     seed: 59,
   },
   skylight: {
@@ -314,7 +338,7 @@ export const ROOF_PRESETS: Record<RoofType, RoofConfig> = {
     mechZoneRatio: 0.56,
     solarZoneQuota: 0.3,
     frontFace: null,
-    parts: roofParts('#43464a', '#ccc9c2', '#3d3f42', '#2e4a43'),
+    parts: roofParts('#43464a', '#3d3f42', '#2e4a43'),
     seed: 71,
   },
   eave: {
@@ -342,7 +366,7 @@ export const ROOF_PRESETS: Record<RoofType, RoofConfig> = {
     mechZoneRatio: 0.56,
     solarZoneQuota: 0.3,
     frontFace: null,
-    parts: roofParts('#3d4043', '#d0cdc6', '#3a3c3f', '#31433e'),
+    parts: roofParts('#3d4043', '#3a3c3f', '#31433e'),
     seed: 83,
   },
 }
@@ -365,13 +389,10 @@ export function cloneRoofConfig(config: RoofConfig): RoofConfig {
 function legacyPartDefaults(source: Record<string, unknown>, preset: RoofConfig): Record<RoofPartKey, PartMaterialConfig> {
   let parts = clonePartMaterials(preset.parts)
   const deck = normalizeHexColor(source.deckColor, parts.deck.color)
-  const wall = normalizeHexColor(source.wallColor, parts.cornice.color)
   const metal = normalizeHexColor(source.metalColor, parts.crown.color)
   const glass = normalizeHexColor(source.glassColor, parts.skylight.color)
   parts = withPartColor<RoofPartKey>(parts, 'deck', deck)
-  for (const key of ['cornice', 'parapet', 'penthouse', 'zonePad'] as RoofPartKey[]) {
-    parts = withPartColor(parts, key, wall)
-  }
+  // 屋顶墙体（檐口/女儿墙/机房/平台）统一花岗岩，不再接受旧版 wallColor
   for (const key of ['crown', 'skylightFrame', 'equipment', 'infrastructure'] as RoofPartKey[]) {
     parts = withPartColor(parts, key, metal)
   }

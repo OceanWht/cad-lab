@@ -60,6 +60,14 @@ export function ensureFacadeUv1(geometry: THREE.BufferGeometry): boolean {
  * ExtrudeGeometry 的侧面 UV 直接取自局部坐标（米），因此每个面的 UV 跨度即该面
  * 的真实长度；用整数开间重算 repeat，并把 UV 起点对齐到面起点，
  * 就能保证每个面从第一扇窗到最后一扇窗都是完整的。
+ *
+ * ★ V 轴必须反向平铺：ExtrudeGeometry 的侧面 UV 是 `v = 1 - z`（挤出方向的局部 z），
+ *   经 rotateX(-90°) 后即 `v = 1 - 高度` —— 高度越大 v 越小。而贴图是按 canvas 坐标
+ *   绘制的（canvas 向下 = v 增大，CanvasTexture 默认 flipY），若仍按 minV 正向对齐相位，
+ *   每个楼层带内的贴图就是上下翻转的：贴图里的窗格 / 窗台会跑到玻璃面片与几何窗套的
+ *   另一侧，出现「外面的玻璃盖不住里面程序化窗格」的错位。因此这里用负的 repeatY，
+ *   并把 tile 的 v=0 边锚定到墙面底边（maxV），让采样得到的 v 随高度递增，
+ *   贴图窗格才与按世界坐标生成的窗洞 / 玻璃严格重合。
  */
 export function computeFacadeFaceTiling(
   geometry: THREE.BufferGeometry | null | undefined,
@@ -97,12 +105,13 @@ export function computeFacadeFaceTiling(
   const bays = Math.max(1, Math.round(spanU / bayWidth))
   const floors = Math.max(1, Math.round(spanV / floorHeight))
   const repeatX = bays / spanU
-  const repeatY = floors / spanV
+  // V 轴反向（见上方说明）：负 repeat 让采样 v 随高度递增，tile 的 v=0 边对齐墙面底边
+  const repeatY = -floors / spanV
 
   return {
     repeatX,
     repeatY,
     offsetX: -minU * repeatX,
-    offsetY: -minV * repeatY,
+    offsetY: -maxV * repeatY,
   }
 }

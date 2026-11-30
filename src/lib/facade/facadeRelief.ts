@@ -21,6 +21,8 @@ import {
 import { FACADE_TEXTURE_SIZE, facadeCacheKey, normalizeFacadeProfile } from './facadeTypes'
 import { FACADE_TRIM_REGIONS, facadeModuleMetrics, getFacadeTrimsheet, type FacadeTrimKey } from './facadeTexture'
 import { resolveFacadeModuleGrid } from './facadeFaceTiling'
+import { resolveFacadeWindowSlots, type FacadeWindowSlot } from './facadeWindowSlots'
+import { buildFacadeGlassMeshes } from './facadeGlass'
 import {
   holeRangesForFace,
   subtractHoleRects,
@@ -490,8 +492,8 @@ const MATERIAL_CACHE_LIMIT = 96
 const trimTextureCache = new Map<string, { color: THREE.CanvasTexture; orm: THREE.CanvasTexture }>()
 const TRIM_TEXTURE_CACHE_LIMIT = 24
 
-function createTrimTextures(config: FacadeFaceConfig, textureSize: number) {
-  const trimsheet = getFacadeTrimsheet(config, textureSize)
+function createTrimTextures(config: FacadeFaceConfig, textureSize: number, detail: boolean) {
+  const trimsheet = getFacadeTrimsheet(config, textureSize, detail)
   const colorTex = new THREE.CanvasTexture(trimsheet.color)
   colorTex.colorSpace = THREE.SRGBColorSpace
   colorTex.wrapS = THREE.ClampToEdgeWrapping
@@ -507,15 +509,15 @@ function createTrimTextures(config: FacadeFaceConfig, textureSize: number) {
   return { color: colorTex, orm: ormTex }
 }
 
-function getTrimTextures(config: FacadeFaceConfig, textureSize: number) {
-  const key = `${facadeCacheKey(config)}|${textureSize}`
+function getTrimTextures(config: FacadeFaceConfig, textureSize: number, detail: boolean) {
+  const key = `${facadeCacheKey(config)}|${textureSize}|${detail ? 'detail' : 'flat'}`
   const hit = trimTextureCache.get(key)
   if (hit) {
     trimTextureCache.delete(key)
     trimTextureCache.set(key, hit)
     return hit
   }
-  const entry = createTrimTextures(config, textureSize)
+  const entry = createTrimTextures(config, textureSize, detail)
   trimTextureCache.set(key, entry)
   if (trimTextureCache.size > TRIM_TEXTURE_CACHE_LIMIT) {
     const oldest = trimTextureCache.keys().next().value
@@ -538,8 +540,9 @@ function getFacadeReliefPartMaterial(
   config: FacadeFaceConfig,
   entry: PartBucket,
   textureSize = FACADE_TEXTURE_SIZE,
+  detail = true,
 ): THREE.MeshStandardMaterial {
-  const key = `${facadeCacheKey(config)}|${entry.key}|${textureSize}`
+  const key = `${facadeCacheKey(config)}|${entry.key}|${textureSize}|${detail ? 'detail' : 'flat'}`
   const hit = materialCache.get(key)
   if (hit) {
     materialCache.delete(key)
@@ -547,7 +550,7 @@ function getFacadeReliefPartMaterial(
     return hit
   }
 
-  const textures = getTrimTextures(config, textureSize)
+  const textures = getTrimTextures(config, textureSize, detail)
   const profile = normalizeFacadeProfile(config, config.style)
   const material = new THREE.MeshStandardMaterial({
     map: textures.color,
@@ -589,14 +592,6 @@ export function disposeFacadeReliefMaterialCache(): void {
 /* 几何构建                                                                     */
 /* -------------------------------------------------------------------------- */
 
-interface WindowSlot {
-  /** 窗洞中心 X（面局部） */
-  cx: number
-  width: number
-  bottom: number
-  height: number
-}
-
 function buildFaceParts(
   builder: ReliefBuilder,
   frame: FacadeWallFrame,
@@ -605,7 +600,6 @@ function buildFaceParts(
 ): void {
   builder.setParts(config.parts)
   const profile = normalizeFacadeProfile(config, config.style)
-  const metrics = facadeModuleMetrics(config)
   // 底座覆盖区不生成立面附件：网格仍按整面高度取整，保证与贴图分区对齐
   const skipBelow = Math.max(0, Math.min(baseHeight, frame.height * 0.75))
   const usableHeight = Math.max(0.1, frame.height - skipBelow)
@@ -613,7 +607,6 @@ function buildFaceParts(
   const inset = Math.max(0, Math.min(profile.cornerInset, frame.width * 0.45))
   const relief = profile.relief
 
-  const bandHeight = Math.max(0.04, Math.min(profile.slabBandHeight, grid.floorHeight * 0.4))
   const mullionWidth = Math.max(0.03, profile.mullionWidth)
   const revealDepth = Math.max(0, profile.revealDepth)
 
@@ -655,39 +648,14 @@ function buildFaceParts(
     }
   }
 
-  // 楼层腰线：每层交界一道
-  if (grid.floors > 1) {
-    for (let i = 1; i < grid.floors; i++) {
-      const y = i * grid.floorHeight
-      if (y < skipBelow + 0.05) continue
-      builder.addBox(
-        'slabBand',
-        frame,
-        [Math.max(0.2, frame.width - inset * 2), bandHeight, 0.08],
-        [frame.width / 2, y, 0.05],
-      )
-    }
-  }
-
-  // 窗洞 / 窗台 / 阳台：与贴图分区共用同一套开间层数
-  const windowW = Math.min(grid.bayWidth * 0.92, Math.max(0.3, metrics.windowWidth))
-  const windowH = Math.max(0.3, Math.min(grid.floorHeight - 0.2, metrics.windowHeight))
-  const slots: WindowSlot[] = []
-  for (let floor = 0; floor < grid.floors; floor++) {
-    for (let bay = 0; bay < grid.bays; bay++) {
-      const cx = (bay + 0.5) * grid.bayWidth
-      if (cx - windowW / 2 < inset || cx + windowW / 2 > frame.width - inset) continue
-      const bottom = floor * grid.floorHeight + Math.min(metrics.windowBottom, grid.floorHeight - windowH - 0.1)
-      // 落在底座覆盖区内的整排窗直接跳过，不在底座上开口
-      if (bottom < skipBelow + 0.02) continue
-      slots.push({ cx, width: windowW, bottom, height: windowH })
-    }
-  }
+  // 窗洞 / 窗台 / 阳台：与贴图分区、透射玻璃面片共用同一份槽位
+  const slots: FacadeWindowSlot[] = resolveFacadeWindowSlots(frame.width, frame.height, config, baseHeight)
 
   const wantReveal = revealDepth >= 0.1 && relief.sill
-  const frameBorder = Math.max(0.05, Math.min(0.14, windowW * 0.06 + revealDepth * 0.3))
 
   for (const slot of slots) {
+    // 窗套外扩宽度：随窗宽与内凹深度变化，太窄会露出贴图上的窗框
+    const frameBorder = Math.max(0.05, Math.min(0.14, slot.width * 0.06 + revealDepth * 0.3))
     // 窗台：窗洞下沿外挑
     if (relief.sill) {
       const sillH = Math.max(0.05, Math.min(0.1, grid.floorHeight * 0.03))
@@ -826,6 +794,8 @@ export interface FacadeReliefOptions {
   baseHeight?: number
   /** 门洞开口：与大门面积重叠的装饰构件会被裁剪，避免遮挡门体 */
   openings?: WallOpening[]
+  /** 材质细节：关闭时 trimsheet 退化为纯色块，并与开启状态分开缓存 */
+  detail?: boolean
 }
 
 /**
@@ -879,8 +849,6 @@ export function buildFacadeReliefFromFrames(
     else buildPeripheralParts(builder, frame, baseConfig)
   }
 
-  if (builder.triangles === 0) return null
-
   const textureSize = options.textureSize ?? FACADE_TEXTURE_SIZE
   const group = new THREE.Group()
   group.name = FACADE_RELIEF_GROUP_NAME
@@ -890,7 +858,7 @@ export function buildFacadeReliefFromFrames(
   for (const entry of builder.entries()) {
     const geometry = builder.toGeometry(entry.bucket)
     if (!geometry) continue
-    const material = getFacadeReliefPartMaterial(baseConfig, entry, textureSize)
+    const material = getFacadeReliefPartMaterial(baseConfig, entry, textureSize, options.detail !== false)
     const mesh = new THREE.Mesh(geometry, material)
     mesh.name = `${FACADE_RELIEF_GROUP_NAME}:${entry.part}:${entry.key}`
     mesh.userData.isFacadeRelief = true
@@ -905,6 +873,18 @@ export function buildFacadeReliefFromFrames(
     // 附件不参与拾取，避免遮挡建筑本体的点击
     mesh.raycast = () => {}
     group.add(mesh)
+  }
+
+  // 透射玻璃面片：挂在同一个附件组里，随距离 LOD 一起显隐
+  // （远景隐藏后场景里没有透射体，three 的透射预渲染也随之跳过）
+  let glassTriangles = 0
+  let glassDrawCalls = 0
+  if (options.detail !== false) {
+    for (const glass of buildFacadeGlassMeshes(frames, facadeFaces, { baseHeight })) {
+      group.add(glass)
+      glassDrawCalls += 1
+      glassTriangles += (glass.geometry.index?.count ?? 0) / 3
+    }
   }
   if (group.children.length === 0) return null
 
@@ -922,14 +902,16 @@ export function buildFacadeReliefFromFrames(
   const radius = Math.max(maxWidth, maxHeight) * 0.75
   group.userData.__reliefCenter = center
   group.userData.__reliefLodDistance = Math.max(60, radius * 10)
+  // 透射玻璃会额外触发一遍场景预渲染，比普通附件更早退场
+  group.userData.__glassLodDistance = Math.max(70, Math.min(group.userData.__reliefLodDistance, 220))
 
   reliefGroups.add(group)
 
   return {
     group,
     stats: {
-      triangles: builder.triangles,
-      drawCalls: builder.drawCalls,
+      triangles: builder.triangles + glassTriangles,
+      drawCalls: builder.drawCalls + glassDrawCalls,
       faces: frames.length,
       budget: options.triangleBudget ?? FACADE_RELIEF_TRIANGLE_BUDGET,
       clamped: builder.clamped,
@@ -973,7 +955,14 @@ export function updateFacadeReliefLod(camera: THREE.Camera): void {
     if (!center) continue
     const limit = Number(group.userData.__reliefLodDistance) || 120
     world.copy(center).applyMatrix4(group.matrixWorld)
-    group.visible = cameraPos.distanceTo(world) <= limit
+    const distance = cameraPos.distanceTo(world)
+    group.visible = distance <= limit
+    // 玻璃面片单独更早隐藏：场景里没有透射体时，three 会跳过多渲染的那一遍
+    const glassLimit = Number(group.userData.__glassLodDistance) || limit
+    const glassVisible = distance <= glassLimit
+    for (const child of group.children) {
+      if (child.userData?.isFacadeGlass) child.visible = glassVisible
+    }
   }
 }
 

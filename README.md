@@ -174,6 +174,12 @@ cad-lab 内部的门 / 窗 / 门连窗 / 玻璃幕墙建模是完整的：`role:
   失败信息沿用上游库的报错，没有做二次归纳。
 - **子工程与 webmap 是快照式复制**。`src/lib/{facade,podium,roof,gate}` 是拷贝件，不是共享包；
   修改构件配置结构必须两端同步，否则建筑包在编辑器侧会解析出错。
+- **程序化材质生成器有同步门禁**。`src/lib/view3d/materials` 下的 `textureFactory` 与
+  `detail/{noise,surfaceGrain,brushedMetal,roofSurface,parapetGranite,solarPanel,materialDetailFlag}`
+  共 8 个拷贝件，由 `npm run verify:materials` 与上游 webmap 同名文件比对（忽略 CRLF/LF），
+  `npm run build` 已内置该校验，漂移时直接失败；确认差异归属后执行 `npm run sync:materials`
+  用上游覆盖本地。`textureRegistry.ts` 为本地增强（补充内存基线日志），不参与比对。
+  子工程被整体拷到仓库之外时上游目录不存在，校验按独立部署形态跳过。
 - 测试覆盖偏几何（面序、法线、group 切分、墙厚证据回填），**没有端到端的「导出 → 导入 → 渲染」集成测试**，
   跨端效果仍以人工导入实测为准。
 

@@ -27,9 +27,15 @@ import {
   type RingXZ,
 } from '../podium/podiumBuilder'
 import { normalizeRoofConfig } from './roofTypes'
+import { getRoofSurfaceMaps } from '@/lib/view3d/materials/detail/roofSurface'
+import { getParapetGraniteMaps } from '@/lib/view3d/materials/detail/parapetGranite'
+import { getSolarPanelMaps } from '@/lib/view3d/materials/detail/solarPanel'
+import { getBrushedMetalMaps } from '@/lib/view3d/materials/detail/brushedMetal'
+import { markMaterialDetailAlbedo } from '@/lib/view3d/materials/detail/materialDetailFlag'
 
 export const ROOF_GROUP_NAME = '__buildingRoof__'
-export const ROOF_TRIANGLE_BUDGET = 8000
+// 屋顶整体并入少量网格，24k 三角面仍然很轻；留足余量，避免密集设备时后面的细节被裁掉
+export const ROOF_TRIANGLE_BUDGET = 24000
 
 const MAX_RING_POINTS = 96
 const Y_AXIS = new THREE.Vector3(0, 1, 0)
@@ -52,6 +58,8 @@ export interface RoofBuildOptions {
   /** 正面 faceIndex；null/缺省时自动（大门所在面或最长边） */
   frontFaceIndex?: number | null
   triangleBudget?: number
+  /** 是否给屋面板挂程序化屋面细节（砾石 albedo + 粗糙度）；关闭时保持纯色 */
+  materialDetail?: boolean
 }
 
 export interface RoofBuildResult {
@@ -105,6 +113,16 @@ function pointInRing(ring: RingXZ, x: number, z: number): boolean {
   return inside
 }
 
+/** 圆周采样成闭合环（XZ 平面），用于旋转体的端盖与环形构件 */
+function circleRing(cx: number, cz: number, radius: number, sides: number): RingXZ {
+  const ring: RingXZ = []
+  for (let i = 0; i < sides; i++) {
+    const a = (i / sides) * Math.PI * 2
+    ring.push([cx + Math.cos(a) * radius, cz + Math.sin(a) * radius])
+  }
+  return ring
+}
+
 /** 确定性伪随机（屋面设备布置用） */
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0
@@ -134,16 +152,21 @@ function clipLineToRing(
   const samples = Math.max(8, Math.min(600, Math.ceil((tMax - tMin) / step)))
   const intervals: Array<[number, number]> = []
   let start: number | null = null
+  /** 最后一个落在环内的采样点；区间终点必须用它，不能用第一个环外采样点 */
+  let lastInside: number | null = null
   for (let i = 0; i <= samples; i++) {
     const t = tMin + ((tMax - tMin) * i) / samples
     const inside = pointInRing(ring, ox + dir[0] * t, oz + dir[1] * t)
-    if (inside && start == null) start = t
-    if (!inside && start != null) {
-      if (t - start > 0.35) intervals.push([start, t])
-      start = null
+    if (inside) {
+      if (start == null) start = t
+      lastInside = t
+      continue
     }
+    if (start != null && lastInside != null && lastInside - start > 0.35) intervals.push([start, lastInside])
+    start = null
+    lastInside = null
   }
-  if (start != null && tMax - start > 0.35) intervals.push([start, tMax])
+  if (start != null && lastInside != null && lastInside - start > 0.35) intervals.push([start, lastInside])
   return intervals
 }
 
@@ -203,6 +226,111 @@ class RoofBuilder {
     }
     bucket.indices.push(base, base + 1, base + 2)
     this.triangles += 1
+  }
+
+  /**
+   * 平滑三角面：按顶点传入法线，自动修正绕序。
+   * 旋转体、球冠与墙面凸台等曲面必须走这里，才能保证圆周方向法线连续、不出现棱面。
+   */
+  private pushSmoothTriangle(
+    key: RoofMaterialKey,
+    a: THREE.Vector3,
+    b: THREE.Vector3,
+    c: THREE.Vector3,
+    na: THREE.Vector3,
+    nb: THREE.Vector3,
+    nc: THREE.Vector3,
+    ref: THREE.Vector3,
+  ): void {
+    const bucket = this.buckets[this.resolveKey(key)]
+    const face = new THREE.Vector3().crossVectors(
+      new THREE.Vector3().subVectors(b, a),
+      new THREE.Vector3().subVectors(c, a),
+    )
+    const flip = face.dot(ref) < 0
+    const pts = flip ? [a, c, b] : [a, b, c]
+    const nrm = flip ? [na, nc, nb] : [na, nb, nc]
+    const base = bucket.positions.length / 3
+    for (let k = 0; k < 3; k++) {
+      const p = pts[k]
+      const nor = nrm[k].clone().normalize()
+      bucket.positions.push(p.x, p.y, p.z)
+      bucket.normals.push(nor.x, nor.y, nor.z)
+      const [u, v] = planarUV(nor, p)
+      bucket.uvs.push(u, v)
+    }
+    bucket.indices.push(base, base + 1, base + 2)
+    this.triangles += 1
+  }
+
+  /**
+   * 旋转体（Lathe）：把 (半径, 高度) 母线轮廓绕竖直轴旋转成曲面。
+   *
+   * - 圆周按 `sides` 细分（默认 40 段），配合逐顶点法线，圆形轮廓平滑且没有棱面；
+   * - 顶点法线取相邻母线段法线的平均值，母线折点处也是连续着色；
+   * - 轮廓按从下到上给出；`caps` 控制是否补水平端盖（半径需大于 0）。
+   */
+  addRevolution(
+    key: RoofMaterialKey,
+    cx: number,
+    cz: number,
+    profile: ReadonlyArray<readonly [number, number]>,
+    sides = 40,
+    caps: { top?: boolean; bottom?: boolean } = {},
+  ): void {
+    const n = Math.max(8, Math.round(sides))
+    const m = profile.length
+    if (m < 2) return
+    const capCost = (caps.bottom ? n * 2 : 0) + (caps.top ? n * 2 : 0)
+    if (!this.canAfford((m - 1) * n * 2 + capCost)) return
+    // 母线段法线：切线 (dr, dy) 的垂线 (dy, -dr) 指向外侧
+    const segNormals: Array<[number, number]> = []
+    for (let i = 0; i < m - 1; i++) {
+      const dr = profile[i + 1][0] - profile[i][0]
+      const dy = profile[i + 1][1] - profile[i][1]
+      const len = Math.hypot(dr, dy) || 1
+      segNormals.push([dy / len, -dr / len])
+    }
+    // 轮廓顶点法线 = 前后两段法线的平均，折点处不会出现硬边
+    const vertexNormals: Array<[number, number]> = profile.map((_, i) => {
+      if (i === 0) return segNormals[0]
+      if (i === m - 1) return segNormals[m - 2]
+      const prev = segNormals[i - 1]
+      const next = segNormals[i]
+      const len = Math.hypot(prev[0] + next[0], prev[1] + next[1]) || 1
+      return [(prev[0] + next[0]) / len, (prev[1] + next[1]) / len]
+    })
+    const point = (i: number, a: number): THREE.Vector3 =>
+      new THREE.Vector3(cx + Math.cos(a) * profile[i][0], profile[i][1], cz + Math.sin(a) * profile[i][0])
+    const normalAt = (i: number, a: number): THREE.Vector3 => {
+      const [nr, ny] = vertexNormals[i]
+      return new THREE.Vector3(Math.cos(a) * nr, ny, Math.sin(a) * nr)
+    }
+    for (let i = 0; i < m - 1; i++) {
+      for (let j = 0; j < n; j++) {
+        const a0 = (j / n) * Math.PI * 2
+        const a1 = ((j + 1) / n) * Math.PI * 2
+        const p00 = point(i, a0)
+        const p01 = point(i, a1)
+        const p10 = point(i + 1, a0)
+        const p11 = point(i + 1, a1)
+        const n00 = normalAt(i, a0)
+        const n01 = normalAt(i, a1)
+        const n10 = normalAt(i + 1, a0)
+        const n11 = normalAt(i + 1, a1)
+        // 参考法线取该扇形中点的径向，避免折返母线处绕序判断失败
+        const mid = a0 + Math.PI / n
+        const ref = new THREE.Vector3(Math.cos(mid), 0, Math.sin(mid))
+        this.pushSmoothTriangle(key, p00, p10, p11, n00, n10, n11, ref)
+        this.pushSmoothTriangle(key, p00, p11, p01, n00, n11, n01, ref)
+      }
+    }
+    if (caps.bottom && profile[0][0] > 1e-6) {
+      this.addCap(key, circleRing(cx, cz, profile[0][0], n), profile[0][1], false)
+    }
+    if (caps.top && profile[m - 1][0] > 1e-6) {
+      this.addCap(key, circleRing(cx, cz, profile[m - 1][0], n), profile[m - 1][1], true)
+    }
   }
 
   /** 四边形，按期望法线自动修正绕序 */
@@ -387,6 +515,49 @@ class RoofBuilder {
     this.addCap(key, bottom, y0, false)
   }
 
+  /**
+   * 墙面压花圆圈：环形侧壁 + 微拱顶，用于不锈钢水箱等的面板凸起。
+   * center 为圆圈贴墙面的中心，normal 为外法线。
+   * 侧壁与拱顶均使用逐顶点径向法线（平滑着色），配合 24 段细分呈真正的圆形。
+   */
+  addBoss(key: RoofMaterialKey, center: THREE.Vector3, radius: number, depth: number, normal: THREE.Vector3, sides = 24): void {
+    const n = Math.max(8, Math.round(sides))
+    if (!this.canAfford(n * 3)) return
+    const outward = normal.clone().normalize()
+    const tangent = new THREE.Vector3().crossVectors(Y_AXIS, outward)
+    if (tangent.lengthSq() < 1e-8) tangent.set(1, 0, 0)
+    tangent.normalize()
+    const up = new THREE.Vector3().crossVectors(outward, tangent).normalize()
+    const angle = (i: number): number => (i / n) * Math.PI * 2
+    const radial = (a: number): THREE.Vector3 =>
+      tangent.clone().multiplyScalar(Math.cos(a)).addScaledVector(up, Math.sin(a))
+    const point = (d: number, a: number): THREE.Vector3 =>
+      center
+        .clone()
+        .addScaledVector(tangent, Math.cos(a) * radius)
+        .addScaledVector(up, Math.sin(a) * radius)
+        .addScaledVector(outward, d)
+    const apex = center.clone().addScaledVector(outward, depth + radius * 0.16)
+    for (let i = 0; i < n; i++) {
+      const a0 = angle(i)
+      const a1 = angle(i + 1)
+      const r0 = radial(a0)
+      const r1 = radial(a1)
+      const mid = r0.clone().add(r1).normalize()
+      const p00 = point(0, a0)
+      const p01 = point(0, a1)
+      const p10 = point(depth, a0)
+      const p11 = point(depth, a1)
+      // 环形侧壁：顶点法线沿圆周平滑过渡
+      this.pushSmoothTriangle(key, p00, p10, p11, r0, r0, r1, mid)
+      this.pushSmoothTriangle(key, p00, p11, p01, r0, r1, r1, mid)
+      // 微拱顶：边缘法线按各自圆周角度计算，相邻扇形共享同一法线，避免出现放射状硬边
+      const rim0 = r0.clone().multiplyScalar(0.55).addScaledVector(outward, 0.85).normalize()
+      const rim1 = r1.clone().multiplyScalar(0.55).addScaledVector(outward, 0.85).normalize()
+      this.pushSmoothTriangle(key, p10, p11, apex, rim0, rim1, outward, outward)
+    }
+  }
+
   toGeometry(key: RoofMaterialKey): THREE.BufferGeometry | null {
     const bucket = this.buckets[key]
     if (bucket.indices.length === 0) return null
@@ -427,13 +598,26 @@ const ROOF_PART_DEPTH_BIAS: Record<RoofPartKey, number> = {
   skylightFrame: -2,
   equipment: -2,
   solar: -2,
+  silverMetal: -2,
+  paintedWhite: -2,
   zonePad: -2,
   infrastructure: -2,
 }
 
-/** 按构件材质的颜色/金属度/粗糙度签名共享基础材质（贴图由场景层另行克隆补挂） */
-function getRoofMaterial(spec: PartMaterialConfig, depthBias = 0): THREE.MeshStandardMaterial {
-  const cacheKey = `${spec.color}|${spec.roughness}|${spec.metalness}|${depthBias}`
+/**
+ * 使用米白花岗岩的屋顶墙体构件：
+ * 檐口、女儿墙、机房与设备平台统一石材，避免屋顶出现两种墙体质感。
+ */
+const ROOF_GRANITE_PARTS = new Set<RoofPartKey>(['cornice', 'parapet', 'penthouse', 'zonePad'])
+
+/**
+ * 按构件材质的颜色/金属度/粗糙度签名共享基础材质（贴图由场景层另行克隆补挂）。
+ *
+ * ★ 缓存键包含 `detailKey`：同一个颜色的屋面板在「开启/关闭砾石细节」下必须是
+ *   两个不同材质实例，否则切换开关后旧材质会带着细节贴图被复用（导出供单测校验）。
+ */
+export function getRoofMaterial(spec: PartMaterialConfig, depthBias = 0, detailKey = 'off'): THREE.MeshStandardMaterial {
+  const cacheKey = `${spec.color}|${spec.roughness}|${spec.metalness}|${depthBias}|${detailKey}`
   const hit = materialCache.get(cacheKey)
   if (hit) {
     materialCache.delete(cacheKey)
@@ -449,6 +633,56 @@ function getRoofMaterial(spec: PartMaterialConfig, depthBias = 0): THREE.MeshSta
     material.polygonOffset = true
     material.polygonOffsetFactor = depthBias
     material.polygonOffsetUnits = depthBias
+  }
+  // ★ 屋面板细节：砾石 albedo + 粗糙度；用户已选贴图时只叠加粗糙度
+  if (detailKey === 'roof-ballast') {
+    const maps = getRoofSurfaceMaps()
+    material.roughnessMap = maps.roughnessMap
+    if (!spec.textureId && !spec.textureUrl) {
+      material.map = maps.map
+      markMaterialDetailAlbedo(material)
+    }
+    material.needsUpdate = true
+  }
+  // ★ 屋顶墙体统一米白花岗岩（檐口/女儿墙/机房/设备平台）：与屋面细节开关无关，
+  //   保证所有屋顶类型观感一致；用户已选贴图时只保留花岗岩粗糙度，albedo 交给用户贴图
+  if (detailKey === 'roof-granite') {
+    const maps = getParapetGraniteMaps()
+    material.roughnessMap = maps.roughnessMap
+    if (!spec.textureId && !spec.textureUrl) {
+      material.map = maps.map
+      markMaterialDetailAlbedo(material)
+    }
+    material.needsUpdate = true
+  }
+  // ★ 光伏板：深蓝黑电池片 + 细银栅线，由贴图给出真实组件观感
+  if (detailKey === 'roof-solar') {
+    const maps = getSolarPanelMaps()
+    material.roughnessMap = maps.roughnessMap
+    if (!spec.textureId && !spec.textureUrl) {
+      material.map = maps.map
+      markMaterialDetailAlbedo(material)
+    }
+    material.needsUpdate = true
+  }
+  // ★ 银色金属件（不锈钢水箱 / 光伏支架）：拉丝贴图 + 强环境反射。
+  //   粗糙度贴图会与材质 roughness 相乘，因此这里把基值设为 1，实际粗糙度由贴图给出。
+  if (detailKey === 'roof-metal') {
+    const maps = getBrushedMetalMaps()
+    material.roughness = 1
+    material.roughnessMap = maps.roughnessMap
+    material.envMapIntensity = 1.4
+    if (!spec.textureId && !spec.textureUrl) {
+      material.map = maps.map
+      markMaterialDetailAlbedo(material)
+    }
+    material.needsUpdate = true
+  }
+  // ★ 白色漆面件（冷却塔塔身 / 风机筒）：漆面有柔和高光，略提高环境反射
+  if (detailKey === 'roof-painted') {
+    material.roughness = Math.min(material.roughness, 0.36)
+    material.envMapIntensity = 1.15
+    material.needsUpdate = true
   }
   material.userData.__buildingRoofMaterial = true
   materialCache.set(cacheKey, material)
@@ -590,10 +824,10 @@ function addAhu(builder: RoofBuilder, f: EquipmentFrame): void {
     builder.addOrientedBox('metal', vec3(lx, y, lz), [size * 0.82, 0.04, 0.11], u, w, 0.5)
   }
 
-  // 侧挂控制箱
+  // 侧挂控制箱：贴住机身侧面，不留悬空缝
   builder.addOrientedBox(
     'metal',
-    vec3(x + u[0] * (size / 2 + 0.11), baseY + h * 0.55, z + u[1] * (size / 2 + 0.11)),
+    vec3(x + u[0] * (size / 2 + 0.05), baseY + h * 0.86, z + u[1] * (size / 2 + 0.05)),
     [0.16, 0.44, 0.3],
     u,
     w,
@@ -606,94 +840,385 @@ function addAhu(builder: RoofBuilder, f: EquipmentFrame): void {
   const stackH = Math.max(0.5, h * 0.26)
   builder.addTaperPrism('metal', sx, sz, size * 0.16, size * 0.13, stackY, stackY + stackH, 8)
   builder.addTaperPrism('metal', sx, sz, size * 0.13, size * 0.23, stackY + stackH, stackY + stackH + 0.1, 8)
+
+  // 第二排风筒：双风机机组常见布局
+  const sx2 = x + u[0] * size * 0.27
+  const sz2 = z + u[1] * size * 0.27
+  const stackH2 = stackH * 0.72
+  builder.addTaperPrism('metal', sx2, sz2, size * 0.11, size * 0.09, stackY, stackY + stackH2, 8)
+  builder.addTaperPrism('metal', sx2, sz2, size * 0.09, size * 0.15, stackY + stackH2, stackY + stackH2 + 0.08, 8)
+
+  // 四角减振垫脚
+  for (const su of [-1, 1]) {
+    for (const sw of [-1, 1]) {
+      builder.addOrientedBox(
+        'metal',
+        vec3(
+          x + u[0] * size * 0.46 * su + w[0] * d * 0.46 * sw,
+          EQUIP_Y + 0.035,
+          z + u[1] * size * 0.46 * su + w[1] * d * 0.46 * sw,
+        ),
+        [0.18, 0.07, 0.18],
+        u,
+        w,
+      )
+    }
+  }
+
+  // 端面检修门：门扇贴面安装 + 把手 + 上下铰链
+  const doorH = h * 0.62
+  const doorY = baseY + h * 0.42
+  const doorU = size / 2 + 0.025
+  builder.addOrientedBox('metal', vec3(x + u[0] * doorU, doorY, z + u[1] * doorU), [0.05, doorH, d * 0.56], u, w)
+  builder.addOrientedBox(
+    'metal',
+    vec3(x + u[0] * (doorU + 0.035), doorY, z + u[1] * (doorU + 0.035)),
+    [0.03, 0.05, 0.18],
+    u,
+    w,
+  )
+  for (const dy of [-0.32, 0.32]) {
+    builder.addOrientedBox(
+      'metal',
+      vec3(x + u[0] * (doorU + 0.025), doorY + doorH * dy, z + u[1] * (doorU + 0.025)),
+      [0.03, 0.12, 0.05],
+      u,
+      w,
+    )
+  }
+
+  // 冷凝水排水管：立管从机身底部落到屋面，再由落地弯头排出
+  const drainX = x - u[0] * (size / 2 + 0.08)
+  const drainZ = z - u[1] * (size / 2 + 0.08)
+  const drainBottom = EQUIP_Y + 0.12
+  const drainH = Math.max(0.3, baseY + h * 0.55 - drainBottom)
+  builder.addOrientedBox('metal', vec3(drainX, drainBottom + drainH / 2, drainZ), [0.06, drainH, 0.06], u, w)
+  builder.addOrientedBox('metal', vec3(drainX + w[0] * 0.18, EQUIP_Y + 0.09, drainZ + w[1] * 0.18), [0.06, 0.06, 0.36], u, w)
 }
 
-/** 冷却塔：混凝土基础 + 十二棱筒身 + 底部进风百叶 + 检修门 + 风机筒身 / 叶片 / 护网 */
+/**
+ * 冷却塔：白色漆面圆形塔身 + 底部进风百叶 + 支腿 + 顶部风机筒与风机。
+ *
+ * 塔身用旋转体生成，圆周 24 段并逐顶点平滑法线，圆形轮廓无棱面；
+ * 竖向板缝、百叶片与顶部法兰分别用回转薄环 / 薄板叠加，避免与塔身曲面穿插。
+ */
 function addCoolingTower(builder: RoofBuilder, f: EquipmentFrame): void {
   const { x, z, size, u, w } = f
   const bodyH = Math.max(1.2, f.height * 0.82)
   const r = size * 0.44
-  builder.addOrientedBox('wall', vec3(x, EQUIP_Y + 0.1, z), [size * 1.18, 0.2, size * 1.18], u, w)
+  const padH = 0.16
+  builder.addOrientedBox('wall', vec3(x, EQUIP_Y + padH / 2, z), [size * 1.12, padH, size * 1.12], u, w)
+  const padTop = EQUIP_Y + padH
 
-  const base = EQUIP_Y + 0.2
-  builder.addPrism('wall', x, z, r, base, base + bodyH, 12)
+  // 支腿：四根向内收的钢支腿，托住塔身
+  const legH = Math.max(0.3, bodyH * 0.14)
+  const shellBottom = padTop + legH
+  builder.withPart('infrastructure', () => {
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI / 4
+      const ca = Math.cos(a)
+      const sa = Math.sin(a)
+      builder.addOrientedBox(
+        'metal',
+        vec3(x + ca * r * 0.86, padTop + legH / 2, z + sa * r * 0.86),
+        [0.09, legH, 0.09],
+        [-sa, ca],
+        [ca, sa],
+        -0.22,
+      )
+    }
+    // 支腿之间的水平拉杆，形成底部的环形桁架
+    for (let i = 0; i < 4; i++) {
+      const a = (i / 4) * Math.PI * 2 + Math.PI / 4
+      const ca = Math.cos(a)
+      const sa = Math.sin(a)
+      builder.addOrientedBox(
+        'metal',
+        vec3(x + ca * r * 0.86, padTop + legH * 0.35, z + sa * r * 0.86),
+        [r * 1.2, 0.05, 0.05],
+        [-sa, ca],
+        [ca, sa],
+      )
+    }
+    // 支腿底部加强环梁
+    builder.addRevolution('metal', x, z, [
+      [r * 0.76, padTop + 0.02],
+      [r * 0.76, padTop + 0.09],
+    ], 24)
+  })
 
-  // 底部进风百叶：绕筒身一圈竖窄条
-  const louverY = base + bodyH * 0.2
-  const louverH = bodyH * 0.26
-  for (let i = 0; i < 12; i++) {
-    const a = (i / 12) * Math.PI * 2
-    const ca = Math.cos(a)
-    const sa = Math.sin(a)
-    builder.addOrientedBox(
-      'metal',
-      vec3(x + ca * r * 1.02, louverY, z + sa * r * 1.02),
-      [r * 0.42, louverH, 0.06],
-      [-sa, ca],
-      [ca, sa],
-    )
-  }
+  const louverH = bodyH * 0.28
+  const louverTop = shellBottom + louverH
+  const shellTop = shellBottom + bodyH
+  const ductR = r * 0.62
+  const ductH = Math.max(0.28, bodyH * 0.15)
+  const ductTop = shellTop + ductH
+  const yBarrel = shellBottom + bodyH * 0.74
+  const yShoulder0 = shellBottom + bodyH * 0.8
+  const yShoulder1 = shellBottom + bodyH * 0.88
+  const yShoulder2 = shellBottom + bodyH * 0.95
 
-  // 检修门（正面外侧）
-  builder.addOrientedBox(
-    'metal',
-    vec3(x + w[0] * r * 0.99, base + bodyH * 0.52, z + w[1] * r * 0.99),
-    [Math.min(0.9, r * 0.72), Math.min(bodyH * 0.4, 1.5), 0.08],
-    u,
-    w,
-  )
+  builder.withPart('paintedWhite', () => {
+    // 进风段内筒：挡住塔内视线，底口封板
+    builder.addRevolution('metal', x, z, [
+      [r * 0.9, shellBottom],
+      [r * 0.9, louverTop],
+    ], 20, { bottom: true })
+    // 进风段顶部环形台肩，封闭内筒与塔身之间的缝隙
+    builder.addRingHorizontal('metal', circleRing(x, z, r * 0.9, 20), circleRing(x, z, r, 20), louverTop, true)
 
-  const top = base + bodyH
-  builder.addPrism('metal', x, z, r * 1.06, top, top + 0.1, 12)
+    // 塔身：直筒 → 圆角收肩 → 风机筒，一次旋转成型
+    builder.addRevolution('metal', x, z, [
+      [r, louverTop],
+      [r, yBarrel],
+      [r * 0.99, yShoulder0],
+      [r * 0.9, yShoulder1],
+      [ductR * 1.12, yShoulder2],
+      [ductR, shellTop],
+      [ductR, ductTop],
+    ], 24)
 
-  // 顶部风机筒身
-  const shroudH = Math.max(0.35, bodyH * 0.2)
-  const fanBase = top + 0.1
-  builder.addPrism('metal', x, z, r * 0.66, fanBase, fanBase + shroudH, 10)
+    // 顶部法兰圈：风机筒外翻包边
+    builder.addRevolution('metal', x, z, [
+      [ductR, ductTop - 0.05],
+      [ductR * 1.08, ductTop - 0.035],
+      [ductR * 1.08, ductTop],
+      [ductR * 0.96, ductTop + 0.02],
+    ], 24)
 
-  // 叶片（略微倾斜）
-  const yFan = fanBase + shroudH * 0.62
-  for (let i = 0; i < 4; i++) {
-    const a = (i / 4) * Math.PI * 2 + 0.45
-    const ca = Math.cos(a)
-    const sa = Math.sin(a)
-    builder.addOrientedBox(
-      'metal',
-      vec3(x + ca * r * 0.28, yFan, z + sa * r * 0.28),
-      [r * 0.92, 0.04, 0.11],
-      [ca, sa],
-      [-sa, ca],
-      0.35,
-    )
-  }
+    // 进风百叶：一圈向内下斜的薄叶片，叶间留缝形成进风带
+    const slats = 4
+    for (let i = 0; i < slats; i++) {
+      const y0 = shellBottom + 0.04 + ((louverH - 0.1) * i) / slats
+      builder.addRevolution('metal', x, z, [
+        [r * 0.99, y0],
+        [r * 0.9, y0 + 0.04],
+      ], 20)
+    }
+    // 百叶带竖向分隔杆：立在塔身外表面之外，不与筒壁穿插
+    const mullions = 8
+    for (let i = 0; i < mullions; i++) {
+      const a = (i / mullions) * Math.PI * 2 + Math.PI / mullions
+      const ca = Math.cos(a)
+      const sa = Math.sin(a)
+      builder.addOrientedBox(
+        'metal',
+        vec3(x + ca * (r * 0.98 + 0.02), shellBottom + louverH / 2, z + sa * (r * 0.98 + 0.02)),
+        [0.06, louverH, 0.05],
+        [-sa, ca],
+        [ca, sa],
+      )
+    }
 
-  // 顶部护网（十字）
-  const grillY = fanBase + shroudH + 0.04
-  builder.addOrientedBox('metal', vec3(x, grillY, z), [r * 1.28, 0.035, 0.045], [1, 0], [0, 1])
-  builder.addOrientedBox('metal', vec3(x, grillY, z), [r * 1.28, 0.035, 0.045], [0, 1], [1, 0])
+    // 塔身竖向板缝：贴在直筒段外表面（半径恒定），上下不越过曲面收肩
+    const seams = 10
+    const seamH = yBarrel - louverTop - 0.04
+    for (let i = 0; i < seams; i++) {
+      const a = (i / seams) * Math.PI * 2
+      const ca = Math.cos(a)
+      const sa = Math.sin(a)
+      builder.addOrientedBox(
+        'metal',
+        vec3(x + ca * (r + 0.012), louverTop + 0.02 + seamH / 2, z + sa * (r + 0.012)),
+        [0.05, seamH, 0.024],
+        [-sa, ca],
+        [ca, sa],
+      )
+    }
+
+    // 顶部轴流风机：轮毂 + 五片倾斜叶片
+    const yFan = shellTop + ductH * 0.5
+    builder.addPrism('metal', x, z, ductR * 0.2, yFan - 0.04, yFan + 0.04, 12)
+    const bladeW = ductR * 0.42
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * Math.PI * 2 + 0.35
+      const ca = Math.cos(a)
+      const sa = Math.sin(a)
+      builder.addOrientedBox(
+        'metal',
+        vec3(x + ca * ductR * 0.52, yFan, z + sa * ductR * 0.52),
+        [ductR * 0.66, 0.03, bladeW],
+        [ca, sa],
+        [-sa, ca],
+        0.38,
+      )
+    }
+  })
+
+  // 风机筒顶部护网：两根交叉扁钢
+  const guardY = ductTop + 0.05
+  builder.withPart('silverMetal', () => {
+    builder.addOrientedBox('metal', vec3(x, guardY, z), [ductR * 2.02, 0.03, 0.04], [1, 0], [0, 1])
+    builder.addOrientedBox('metal', vec3(x, guardY, z), [ductR * 2.02, 0.03, 0.04], [0, 1], [1, 0])
+  })
 }
 
-/** 屋顶风机：基础墩 + 阻尼箱 + 十棱筒身 + 顶盖 + 支腿 + 护网 */
+/**
+ * 屋顶风机：无动力旋转风帽（不锈钢方形底座 + 圆形转接筒 + 竖向叶片风轮 + 浅穹顶）。
+ *
+ * 转接筒、箍带、风轮底环与穹顶都由旋转体生成，圆周 24 段并逐顶点平滑法线，
+ * 圆形是真圆；叶片是带迎风角、上收下张的扭曲薄板，正反两面与两侧板边都有面，
+ * 近距离查看不会漏面，轮廓也更接近真实风帽的裙摆。
+ */
 function addRoofFan(builder: RoofBuilder, f: EquipmentFrame): void {
   const { x, z, size, u, w } = f
-  const s = size * 0.82
-  builder.addOrientedBox('wall', vec3(x, EQUIP_Y + 0.15, z), [s, 0.3, s], u, w)
-  builder.addOrientedBox('metal', vec3(x, EQUIP_Y + 0.34, z), [s * 0.62, 0.1, s * 0.62], u, w)
-  const y0 = EQUIP_Y + 0.4
-  const h = Math.max(0.6, f.height * 0.55)
-  builder.addPrism('metal', x, z, s * 0.36, y0, y0 + h, 10)
-  builder.addPrism('metal', x, z, s * 0.44, y0 + h, y0 + h + 0.08, 10)
-  // 支腿
-  for (let i = 0; i < 3; i++) {
-    const a = (i / 3) * Math.PI * 2 + 0.4
-    builder.addColumn('metal', x + Math.cos(a) * s * 0.42, z + Math.sin(a) * s * 0.42, y0, h * 0.9, 0.06)
-  }
-  for (let i = 0; i < 3; i++) {
-    const a = (i / 3) * Math.PI
-    const ca = Math.cos(a)
-    const sa = Math.sin(a)
-    builder.addOrientedBox('metal', vec3(x, y0 + h + 0.11, z), [s * 0.8, 0.035, 0.045], [ca, sa], [-sa, ca])
-  }
+  const s = size * 0.86
+  const plateH = 0.1
+  const plateTop = EQUIP_Y + plateH
+  const neckR = s * 0.3
+  const transH = 0.17
+  const transTop = plateTop + transH
+  const neckTop = transTop + 0.22
+  const R = s * 0.47
+  const vaneH = Math.max(0.4, Math.min(R * 0.55, f.height * 0.3))
+  const cageBottom = neckTop + 0.04
+  const cageTop = cageBottom + vaneH
+  const domeH = R * 0.24
+  const seg = 24
+
+  // 风帽整体为不锈钢拉丝面：银色金属件统一挂拉丝贴图并提高环境反射
+  builder.withPart('silverMetal', () => {
+    // 方形底座：薄钢板 + 上折边
+    builder.addOrientedBox('metal', vec3(x, EQUIP_Y + plateH / 2, z), [s, plateH, s], u, w)
+    builder.addOrientedBox('metal', vec3(x, plateTop + 0.012, z), [s * 0.9, 0.024, s * 0.9], u, w)
+    // 方形口到圆形的折板过渡：24 段，沿方角方向折起
+    const sqHalf = s * 0.42
+    const transitionSlope = (sqHalf - neckR) / transH
+    for (let i = 0; i < seg; i++) {
+      const a0 = (i / seg) * Math.PI * 2
+      const a1 = ((i + 1) / seg) * Math.PI * 2
+      const mid = (a0 + a1) / 2
+      const squareAt = (a: number): THREE.Vector3 => {
+        const c = Math.cos(a)
+        const si = Math.sin(a)
+        const t = sqHalf / Math.max(Math.abs(c), Math.abs(si))
+        return vec3(x + c * t, plateTop + 0.024, z + si * t)
+      }
+      const circleAt = (a: number): THREE.Vector3 =>
+        vec3(x + Math.cos(a) * neckR, transTop, z + Math.sin(a) * neckR)
+      builder.addQuad(
+        'metal',
+        [squareAt(a0), squareAt(a1), circleAt(a1), circleAt(a0)],
+        new THREE.Vector3(Math.cos(mid), transitionSlope, Math.sin(mid)).normalize(),
+      )
+    }
+    // 圆形颈筒：底部法兰圈 + 筒身 + 顶部箍带
+    builder.addRevolution('metal', x, z, [
+      [neckR * 1.1, transTop - 0.02],
+      [neckR * 1.1, transTop + 0.02],
+      [neckR, transTop + 0.05],
+      [neckR, cageBottom],
+    ], seg)
+    builder.addRevolution('metal', x, z, [
+      [neckR * 1.07, neckTop - 0.05],
+      [neckR * 1.07, neckTop - 0.015],
+    ], seg)
+
+    // 风轮底盘：颈筒到叶片环的环形底板（从下方看是封底的）
+    builder.addRingHorizontal(
+      'metal',
+      circleRing(x, z, neckR, seg),
+      circleRing(x, z, R * 1.16, seg),
+      cageBottom,
+      false,
+    )
+    // 底环与顶环：收住叶片两端，形成风帽的上下箍
+    builder.addRevolution('metal', x, z, [
+      [R * 1.16, cageBottom - 0.02],
+      [R * 1.16, cageBottom + 0.035],
+    ], seg)
+    builder.addRevolution('metal', x, z, [
+      [R * 1.02, cageTop - 0.03],
+      [R * 1.02, cageTop + 0.02],
+    ], seg)
+
+    // 风轮叶片：20 片竖向薄板，带迎风角与轻微扭转，底张顶收
+    const vanes = 20
+    const pitch = 0.6
+    const halfChord = ((Math.PI * 2 * R) / vanes) * 0.33
+    const halfThick = 0.014
+    const vanePoint = (a: number, vaneT: number, cu: number, side: number): THREE.Vector3 => {
+      const ca = Math.cos(a)
+      const sa = Math.sin(a)
+      const tx = -sa
+      const tz = ca
+      const twist = pitch + 0.16 * vaneT
+      const dx = tx * Math.cos(twist) + ca * Math.sin(twist)
+      const dz = tz * Math.cos(twist) + sa * Math.sin(twist)
+      const rr = R * (1.04 - 0.07 * vaneT) + side * halfThick
+      return vec3(x + ca * rr + dx * cu, cageBottom + vaneH * vaneT, z + sa * rr + dz * cu)
+    }
+    const vaneNormal = (a: number, vaneT: number): THREE.Vector3 => {
+      const ca = Math.cos(a)
+      const sa = Math.sin(a)
+      const tx = -sa
+      const tz = ca
+      const twist = pitch + 0.16 * vaneT
+      const dx = tx * Math.cos(twist) + ca * Math.sin(twist)
+      const dz = tz * Math.cos(twist) + sa * Math.sin(twist)
+      // 水平法线 = cross(Y, 弦向)
+      return new THREE.Vector3(dz, 0, -dx)
+    }
+    const chordNormal = (a: number, vaneT: number, sign: number): THREE.Vector3 => {
+      const ca = Math.cos(a)
+      const sa = Math.sin(a)
+      const twist = pitch + 0.16 * vaneT
+      const dx = -sa * Math.cos(twist) + ca * Math.sin(twist)
+      const dz = ca * Math.cos(twist) + sa * Math.sin(twist)
+      return new THREE.Vector3(dx * sign, 0, dz * sign)
+    }
+    for (let v = 0; v < vanes; v++) {
+      const a = (v / vanes) * Math.PI * 2
+      for (let i = 0; i < 2; i++) {
+        const t0 = i / 2
+        const t1 = (i + 1) / 2
+        // 正面 / 背面
+        for (const side of [1, -1]) {
+          builder.addQuad(
+            'metal',
+            [
+              vanePoint(a, t0, -halfChord, side),
+              vanePoint(a, t0, halfChord, side),
+              vanePoint(a, t1, halfChord, side),
+              vanePoint(a, t1, -halfChord, side),
+            ],
+            vaneNormal(a, (t0 + t1) / 2).multiplyScalar(side),
+          )
+        }
+        // 两侧板边：给出板厚，避免叶片像纸片
+        for (const cu of [-halfChord, halfChord]) {
+          builder.addQuad(
+            'metal',
+            [
+              vanePoint(a, t0, cu, 1),
+              vanePoint(a, t0, cu, -1),
+              vanePoint(a, t1, cu, -1),
+              vanePoint(a, t1, cu, 1),
+            ],
+            chordNormal(a, (t0 + t1) / 2, cu > 0 ? 1 : -1),
+          )
+        }
+      }
+    }
+
+    // 穹顶盖：帽檐外扩到叶片之外，形成风帽的压顶轮廓
+    builder.addRevolution('metal', x, z, [
+      [R * 1.16, cageTop - 0.04],
+      [R * 1.16, cageTop + 0.02],
+      [R * 1.06, cageTop + 0.07],
+      [R * 0.82, cageTop + 0.13],
+      [R * 0.55, cageTop + 0.18],
+      [R * 0.28, cageTop + domeH],
+      [R * 0.13, cageTop + domeH + 0.02],
+    ], seg)
+    // 顶部轴承帽 + 小圆球顶饰
+    builder.addPrism('metal', x, z, R * 0.13, cageTop + domeH + 0.02, cageTop + domeH + 0.06, 16)
+    builder.addRevolution('metal', x, z, [
+      [R * 0.095, cageTop + domeH + 0.06],
+      [R * 0.075, cageTop + domeH + 0.085],
+      [R * 0.035, cageTop + domeH + 0.105],
+    ], 16, { top: true })
+  })
 }
 
 /** 管道组：双管 + 法兰 + 管卡支架 + 端部立管与防雨帽 */
@@ -737,9 +1262,23 @@ function addDuctRun(builder: RoofBuilder, f: EquipmentFrame, halfLen: number): v
   const riserH = Math.max(0.5, y + 0.6)
   builder.addOrientedBox('metal', vec3(ex, y + riserH / 2, ez), [pipe * 2.2, riserH, pipe * 2.2], u, w)
   builder.addOrientedBox('metal', vec3(ex, y + riserH + 0.04, ez), [pipe * 3.0, 0.08, pipe * 3.0], u, w)
+  // 管道加强环 + 立管阀门手柄
+  for (const k of [-1, 1]) {
+    const off = k * Math.max(0.28, size * 0.19)
+    for (const t of [-0.12, 0.12]) {
+      builder.addOrientedBox(
+        'metal',
+        vec3(x + u[0] * halfLen * t + w[0] * off, y, z + u[1] * halfLen * t + w[1] * off),
+        [0.05, pipe * 2.3, pipe * 2.3],
+        u,
+        w,
+      )
+    }
+  }
+  builder.addOrientedBox('metal', vec3(ex, y + riserH * 0.55, ez), [0.05, 0.05, pipe * 3.4], u, w)
 }
 
-/** 太阳能板阵列：滑轨底座 + 支柱 + 两排三列倾斜光伏板 */
+/** 太阳能板阵列：银色铝支架 + 带银色边框的深色光伏组件 */
 function addSolarArray(builder: RoofBuilder, f: EquipmentFrame): void {
   const { x, z, size, u, w } = f
   const cols = 3
@@ -747,36 +1286,48 @@ function addSolarArray(builder: RoofBuilder, f: EquipmentFrame): void {
   const tilt = 0.42
   const panelU = (size / cols) * 0.94
   const panelD = size * 0.46
+  const c = Math.cos(tilt)
+  const s = Math.sin(tilt)
 
-  // 滑轨
-  for (const k of [-1, 1]) {
-    builder.addOrientedBox(
-      'metal',
-      vec3(x + w[0] * k * size * 0.24, EQUIP_Y + 0.09, z + w[1] * k * size * 0.24),
-      [size * 1.02, 0.12, 0.14],
-      u,
-      w,
-    )
-  }
-  // 支柱
-  for (const cu of [-0.32, 0, 0.32]) {
-    builder.addOrientedBox(
-      'metal',
-      vec3(x + u[0] * size * cu, EQUIP_Y + 0.28, z + u[1] * size * cu),
-      [0.1, 0.44, size * 0.56],
-      u,
-      w,
-    )
-  }
-  // 光伏板：2 排 3 列，向正面方向倾斜
+  // 支架（银色阳极氧化铝）：纵向滑轨 + 横向立柱
+  builder.withPart('silverMetal', () => {
+    for (const k of [-1, 1]) {
+      builder.addOrientedBox(
+        'metal',
+        vec3(x + w[0] * k * size * 0.24, EQUIP_Y + 0.09, z + w[1] * k * size * 0.24),
+        [size * 1.02, 0.12, 0.14],
+        u,
+        w,
+      )
+    }
+    for (const cu of [-0.32, 0, 0.32]) {
+      builder.addOrientedBox(
+        'metal',
+        vec3(x + u[0] * size * cu, EQUIP_Y + 0.28, z + u[1] * size * cu),
+        [0.1, 0.44, size * 0.56],
+        u,
+        w,
+      )
+    }
+  })
+
+  // 光伏板：2 排 3 列，向正面方向倾斜；银色边框略大于深色玻璃面
   for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const offU = (c - (cols - 1) / 2) * (size / cols)
+    for (let col = 0; col < cols; col++) {
+      const offU = (col - (cols - 1) / 2) * (size / cols)
       const offW = (r - (rows - 1) / 2) * size * 0.52
+      const cx = x + u[0] * offU + w[0] * offW
+      const cz = z + u[1] * offU + w[1] * offW
+      const cy = EQUIP_Y + 0.58
+      builder.withPart('silverMetal', () => {
+        builder.addOrientedBox('metal', vec3(cx, cy, cz), [panelU * 1.06, 0.05, panelD * 1.06], u, w, tilt)
+      })
+      // 玻璃面沿板面法线抬起，压在银色边框之上
+      const lift = 0.055
       builder.addOrientedBox(
         'glass',
-        vec3(x + u[0] * offU + w[0] * offW, EQUIP_Y + 0.58, z + u[1] * offU + w[1] * offW),
-        [panelU, 0.06, panelD],
+        vec3(cx + w[0] * s * lift, cy + c * lift, cz + w[1] * s * lift),
+        [panelU * 0.97, 0.06, panelD * 0.97],
         u,
         w,
         tilt,
@@ -785,34 +1336,118 @@ function addSolarArray(builder: RoofBuilder, f: EquipmentFrame): void {
   }
 }
 
-/** 水箱：混凝土基础 + 十二棱筒身 + 加强箍 + 锥台收口 + 检修梯 + 人孔 */
+/** 水箱：混凝土基础 + 槽钢底架 + 银色不锈钢长方体箱体（面板压花圆圈）+ 检修梯与管口 */
 function addWaterTank(builder: RoofBuilder, f: EquipmentFrame): void {
   const { x, z, size, u, w } = f
-  const r = size * 0.42
-  const h = Math.max(1.4, f.height * 0.9)
-  builder.addOrientedBox('wall', vec3(x, EQUIP_Y + 0.1, z), [size * 1.08, 0.2, size * 1.08], u, w)
+  const bodyW = size
+  const bodyD = size * 0.66
+  const bodyH = Math.max(1.8, f.height * 0.9)
+  // 混凝土基础
+  builder.addOrientedBox('wall', vec3(x, EQUIP_Y + 0.1, z), [bodyW * 1.16, 0.2, bodyD * 1.16], u, w)
   const base = EQUIP_Y + 0.2
-  const bodyH = h * 0.84
-  builder.addPrism('metal', x, z, r, base, base + bodyH, 12)
-  builder.addTaperPrism('metal', x, z, r, r * 0.4, base + bodyH, base + h, 12)
-  // 加强箍
-  for (const t of [0.28, 0.56]) {
-    builder.addPrism('metal', x, z, r * 1.02, base + bodyH * t, base + bodyH * t + 0.07, 12)
-  }
-  // 检修梯
-  const lx = x + w[0] * (r + 0.14)
-  const lz = z + w[1] * (r + 0.14)
-  for (let i = 0; i < 4; i++) {
-    builder.addOrientedBox(
-      'metal',
-      vec3(lx, base + 0.4 + ((bodyH - 0.5) * i) / 3, lz),
-      [0.44, 0.035, 0.035],
-      u,
-      w,
-    )
-  }
-  // 顶部人孔
-  builder.addPrism('metal', x + u[0] * r * 0.4, z + u[1] * r * 0.4, r * 0.16, base + h, base + h + 0.18, 8)
+  // 槽钢底架：沿四边一圈，托住箱体
+  builder.withPart('infrastructure', () => {
+    for (const k of [-1, 1]) {
+      builder.addOrientedBox(
+        'metal',
+        vec3(x + w[0] * k * bodyD * 0.5, base + 0.07, z + w[1] * k * bodyD * 0.5),
+        [bodyW * 1.02, 0.14, 0.1],
+        u,
+        w,
+      )
+      builder.addOrientedBox(
+        'metal',
+        vec3(x + u[0] * k * bodyW * 0.5, base + 0.07, z + u[1] * k * bodyW * 0.5),
+        [0.1, 0.14, bodyD * 1.02],
+        u,
+        w,
+      )
+    }
+  })
+  const bottom = base + 0.14
+  const top = bottom + bodyH
+  const rows = 3
+  const panelH = bodyH / rows
+
+  // 不锈钢箱体：银灰色板材 + 每个面板中心的压花圆圈
+  builder.withPart('silverMetal', () => {
+    builder.addOrientedBox('metal', vec3(x, bottom + bodyH / 2, z), [bodyW, bodyH, bodyD], u, w)
+    // 顶部包边
+    for (const k of [-1, 1]) {
+      builder.addOrientedBox('metal', vec3(x + w[0] * k * bodyD * 0.5, top - 0.03, z + w[1] * k * bodyD * 0.5), [bodyW, 0.06, 0.06], u, w)
+      builder.addOrientedBox('metal', vec3(x + u[0] * k * bodyW * 0.5, top - 0.03, z + u[1] * k * bodyW * 0.5), [0.06, 0.06, bodyD], u, w)
+    }
+    // 四个立面按「3 行 × 若干列」铺压花圆圈，列数保证面板接近正方形
+    const faces: Array<{ nx: number; nz: number; span: number; offset: number; ax: number; az: number; outlets: boolean }> = []
+    for (const side of [-1, 1]) {
+      faces.push({ nx: w[0] * side, nz: w[1] * side, span: bodyW, offset: bodyD / 2, ax: u[0], az: u[1], outlets: side === 1 })
+      faces.push({ nx: u[0] * side, nz: u[1] * side, span: bodyD, offset: bodyW / 2, ax: w[0], az: w[1], outlets: false })
+    }
+    for (const face of faces) {
+      // 列数上限 4：水箱再大也保持照片里每个面板一个压花圆圈的比例，同时控制三角面
+      const cols = Math.min(4, Math.max(1, Math.round(face.span / panelH)))
+      const panelW = face.span / cols
+      const radius = Math.min(panelW, panelH) * 0.33
+      const depth = 0.05 + radius * 0.06
+      // 出水口占用正面底排靠边的两列：该处改放管嘴，不再生成压花圆圈，避免两者互相穿插
+      const outletCols = new Set<number>()
+      if (face.outlets) {
+        for (const ratio of [-0.3, 0.3]) {
+          let best = 0
+          let bestDist = Infinity
+          for (let c = 0; c < cols; c++) {
+            const d = Math.abs(-face.span / 2 + (c + 0.5) * panelW - ratio * bodyW)
+            if (d < bestDist) {
+              bestDist = d
+              best = c
+            }
+          }
+          outletCols.add(best)
+        }
+      }
+      const faceNormal = new THREE.Vector3(face.nx, 0, face.nz)
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const off = -face.span / 2 + (c + 0.5) * panelW
+          const px = x + face.ax * off + face.nx * face.offset
+          const pz = z + face.az * off + face.nz * face.offset
+          const py = bottom + (r + 0.5) * panelH
+          if (r === 0 && outletCols.has(c)) {
+            builder.addBoss('metal', vec3(px, py, pz), 0.11, 0.22, faceNormal, 16)
+          } else {
+            builder.addBoss('metal', vec3(px, py, pz), radius, depth, faceNormal)
+          }
+        }
+      }
+    }
+    // 检修梯：双立杆 + 踏棍，贴着背面
+    const lz0 = -bodyD / 2 - 0.03
+    for (const k of [-1, 1]) {
+      const off = k * 0.2
+      builder.addOrientedBox(
+        'metal',
+        vec3(x + u[0] * off + w[0] * lz0, bottom + bodyH * 0.45, z + u[1] * off + w[1] * lz0),
+        [0.04, bodyH * 0.86, 0.04],
+        u,
+        w,
+      )
+    }
+    for (let i = 0; i < 6; i++) {
+      builder.addOrientedBox(
+        'metal',
+        vec3(x + w[0] * lz0, bottom + 0.2 + ((bodyH - 0.4) * i) / 5, z + w[1] * lz0),
+        [0.44, 0.035, 0.035],
+        u,
+        w,
+      )
+    }
+    // 顶部人孔 + 进水管
+    builder.addOrientedBox('metal', vec3(x - u[0] * bodyW * 0.28, top + 0.04, z - u[1] * bodyW * 0.28), [0.6, 0.08, 0.5], u, w)
+    const inletX = x + u[0] * bodyW * 0.3
+    const inletZ = z + u[1] * bodyW * 0.3
+    builder.addPrism('metal', inletX, inletZ, 0.09, top, top + 0.3, 8)
+    builder.addPrism('metal', inletX, inletZ, 0.12, top + 0.3, top + 0.34, 8)
+  })
 }
 
 /** 天线杆：配重底座 + 细杆 + 横臂 + 三面扇区天线 + 避雷尖 */
@@ -828,8 +1463,8 @@ function addAntennaMast(builder: RoofBuilder, f: EquipmentFrame): void {
   for (const t of [0.56, 0.76]) {
     builder.addOrientedBox('metal', vec3(x, base + h * t, z), [Math.max(0.6, size * 0.52), 0.05, 0.05], u, w)
   }
-  // 扇区天线
-  const ar = Math.max(0.16, size * 0.14)
+  // 扇区天线：贴杆安装，避免与杆身之间留空
+  const ar = Math.max(0.1, size * 0.09)
   for (let i = 0; i < 3; i++) {
     const a = (i / 3) * Math.PI * 2 + 0.6
     const ca = Math.cos(a)
@@ -844,6 +1479,15 @@ function addAntennaMast(builder: RoofBuilder, f: EquipmentFrame): void {
   }
   // 避雷尖
   builder.addTaperPrism('metal', x, z, 0.04, 0.006, base + h, base + h + Math.max(0.35, h * 0.12), 4)
+  // 杆底设备柜落在屋面上 + 顶盖 + 馈线管
+  const cabinetX = x + u[0] * Math.max(0.5, size * 0.4)
+  const cabinetZ = z + u[1] * Math.max(0.5, size * 0.4)
+  const cabinetH = 0.85
+  const cabinetBottom = EQUIP_Y + 0.02
+  const cabinetTop = cabinetBottom + cabinetH
+  builder.addOrientedBox('metal', vec3(cabinetX, cabinetBottom + cabinetH / 2, cabinetZ), [0.5, cabinetH, 0.36], u, w)
+  builder.addOrientedBox('metal', vec3(cabinetX, cabinetTop + 0.025, cabinetZ), [0.54, 0.05, 0.4], u, w)
+  builder.addColumn('metal', x + u[0] * Math.max(0.28, size * 0.22), z + u[1] * Math.max(0.28, size * 0.22), base, h * 0.42, 0.05)
 }
 
 /** 屋面分区平台：贴合轮廓的分层薄板 + 边缘矮挡边 */
@@ -1161,6 +1805,12 @@ function addRoofInfrastructure(builder: RoofBuilder, ring: RingXZ, cfg: RoofConf
   const oz = frame.mid[1] - w[1] * inset
   const half = frame.width / 2 + inset
   const railOff = 0.55
+  // 护栏位于步道内侧（远离女儿墙），并按「女儿墙内表面再内缩」的轮廓裁剪，
+  // 端头立柱与横杆都不会插进墙体
+  const railInset = inset + railOff
+  const railOx = frame.mid[0] - w[0] * railInset
+  const railOz = frame.mid[1] - w[1] * railInset
+  const railRing = offsetRingXZ(ring, -(cfg.parapetThickness + 0.2))
 
   // 检修步道：沿正面内侧，逐段裁剪到轮廓内
   const intervals = clipLineToRing(ring, ox, oz, u, -half, half)
@@ -1173,18 +1823,20 @@ function addRoofInfrastructure(builder: RoofBuilder, ring: RingXZ, cfg: RoofConf
       const cx = ox + u[0] * tc
       const cz = oz + u[1] * tc
       builder.addOrientedBox('metal', vec3(cx, EQUIP_Y + 0.06, cz), [seg - 0.06, 0.1, 1.0], u, w)
-      // 内侧护栏：立柱 + 双横杆
-      const rx = cx - w[0] * railOff
-      const rz = cz - w[1] * railOff
+    }
+  }
+
+  // 内侧护栏：立柱 + 双横杆，沿步道内侧连续布置
+  for (const [t0, t1] of clipLineToRing(railRing, railOx, railOz, u, -half, half)) {
+    const len = t1 - t0
+    const segs = Math.max(1, Math.ceil(len / 2.2))
+    const seg = len / segs
+    for (let i = 0; i < segs; i++) {
+      const tc = t0 + seg * (i + 0.5)
+      const rx = railOx + u[0] * tc
+      const rz = railOz + u[1] * tc
       for (const t of [tc - seg / 2 + 0.05, tc + seg / 2 - 0.05]) {
-        builder.addColumn(
-          'metal',
-          ox + u[0] * t - w[0] * railOff,
-          oz + u[1] * t - w[1] * railOff,
-          EQUIP_Y + 0.11,
-          0.92,
-          0.06,
-        )
+        builder.addColumn('metal', railOx + u[0] * t, railOz + u[1] * t, EQUIP_Y + 0.11, 0.92, 0.06)
       }
       for (const y of [0.58, 0.88]) {
         builder.addOrientedBox('metal', vec3(rx, EQUIP_Y + 0.11 + y, rz), [seg - 0.04, 0.045, 0.045], u, w)
@@ -1229,7 +1881,9 @@ function addRoofInfrastructure(builder: RoofBuilder, ring: RingXZ, cfg: RoofConf
     }
   }
   const dl = Math.hypot(ccx - bx, ccz - bz) || 1
-  const offset = cfg.parapetThickness * 0.5 + 0.3
+  // 沿角平分线后退：矩形转角处到两侧墙面的距离约为 0.707×offset，
+  // 因此 offset 需大于 (女儿墙厚 + 安全距) / 0.707，避雷针才不会站进墙里
+  const offset = Math.max(0.9, cfg.parapetThickness * 2 + 0.4)
   const mx = bx + ((ccx - bx) / dl) * offset
   const mz = bz + ((ccz - bz) / dl) * offset
   builder.addColumn('metal', mx, mz, EQUIP_Y + 0.02, 1.1, 0.08)
@@ -1246,8 +1900,10 @@ function addLatticeCrown(builder: RoofBuilder, ring: RingXZ, cfg: RoofConfig): v
   const yTop = height - bar / 2
   const n = ring.length
 
-  // 外圈梁：向内缩半个梁厚，梁外沿与屋顶轮廓齐平
-  const beamRing = offsetRingXZ(ring, -bar / 2)
+  // 外圈梁与立柱：女儿墙存在时整体退到其内表面之后，
+  // 避免立柱从女儿墙中穿出（有女儿墙时不再追求与轮廓齐平）
+  const crownInset = cfg.parapetHeight >= 0.05 ? cfg.parapetThickness + bar / 2 + 0.1 : bar / 2
+  const beamRing = offsetRingXZ(ring, -crownInset)
   for (let i = 0; i < n; i++) {
     const a = beamRing[i]
     const b = beamRing[(i + 1) % n]
@@ -1338,24 +1994,80 @@ function addPenthouse(builder: RoofBuilder, ring: RingXZ, cfg: RoofConfig): void
   const depthLimit = Math.min(bounds.maxX - bounds.minX, bounds.maxZ - bounds.minZ)
   const width = Math.min(Math.max(3, frame.width * cfg.penthouseWidthRatio), frame.width * 0.92)
   const depth = Math.min(Math.max(2, depthLimit * cfg.penthouseDepthRatio), Math.max(2, depthLimit - 1.2))
-  const outward = new THREE.Vector3(frame.outward[0], 0, frame.outward[1])
-  const mid = new THREE.Vector3(frame.mid[0], 0, frame.mid[1])
-  const center = mid.clone().addScaledVector(outward, -(cfg.penthouseInset + depth / 2))
-  builder.addOrientedBox(
-    'wall',
-    new THREE.Vector3(center.x, cfg.penthouseHeight / 2, center.z),
-    [width, cfg.penthouseHeight, depth],
-    frame.dir,
-    frame.outward,
+  const u = frame.dir
+  const w = frame.outward
+  const height = cfg.penthouseHeight
+  const center = new THREE.Vector3(
+    frame.mid[0] - w[0] * (cfg.penthouseInset + depth / 2),
+    0,
+    frame.mid[1] - w[1] * (cfg.penthouseInset + depth / 2),
   )
-  // 机房顶部的深色压边，避免大面积浅色顶面
-  builder.addOrientedBox(
-    'deck',
-    new THREE.Vector3(center.x, cfg.penthouseHeight + 0.06, center.z),
-    [width + 0.3, 0.12, depth + 0.3],
-    frame.dir,
-    frame.outward,
-  )
+  /** 机房局部坐标（沿开间 du、沿进深 dw）→ 世界 XZ */
+  const local = (du: number, dw: number): [number, number] => [
+    center.x + u[0] * du + w[0] * dw,
+    center.z + u[1] * du + w[1] * dw,
+  ]
+
+  // 机房墙体：米白花岗岩（外层的 withPart('penthouse') 已指定基材）
+  builder.addOrientedBox('wall', vec3(center.x, height / 2, center.z), [width, height, depth], u, w)
+
+  // 顶部结构板：深色屋面卷材 + 金属滴水压顶，形成真实的机房收头
+  builder.withPart('deck', () => {
+    builder.addOrientedBox('deck', vec3(center.x, height + 0.09, center.z), [width + 0.4, 0.18, depth + 0.4], u, w)
+  })
+  builder.withPart('crown', () => {
+    builder.addOrientedBox('metal', vec3(center.x, height + 0.2, center.z), [width + 0.5, 0.06, depth + 0.5], u, w)
+  })
+
+  // 门、百叶、排风筒：金属设备材质，与花岗岩墙体分层，避免整间都是石材
+  builder.withPart('equipment', () => {
+    const face = depth / 2
+    // 门扇
+    const [dx, dz] = local(0, face + 0.03)
+    builder.addOrientedBox('metal', vec3(dx, 1.05, dz), [0.92, 2.1, 0.05], u, w)
+    // 门框：两侧竖梃 + 上槛
+    for (const du of [-0.5, 0.5]) {
+      const [fx, fz] = local(du, face + 0.06)
+      builder.addOrientedBox('metal', vec3(fx, 1.1, fz), [0.08, 2.2, 0.09], u, w)
+    }
+    const [lx, lz] = local(0, face + 0.06)
+    builder.addOrientedBox('metal', vec3(lx, 2.2, lz), [1.08, 0.08, 0.09], u, w)
+    // 门把手
+    const [hx, hz] = local(-0.33, face + 0.08)
+    builder.addOrientedBox('metal', vec3(hx, 1.02, hz), [0.12, 0.05, 0.06], u, w)
+    // 门头雨棚 + 支架
+    const [cx, cz] = local(0, face + 0.3)
+    builder.addOrientedBox('metal', vec3(cx, 2.42, cz), [1.3, 0.07, 0.62], u, w)
+    for (const du of [-0.55, 0.55]) {
+      const [bx, bz] = local(du, face + 0.12)
+      builder.addOrientedBox('metal', vec3(bx, 2.3, bz), [0.05, 0.06, 0.4], u, w)
+    }
+
+    // 侧面通风百叶：竖向边框 + 横向叶片
+    const side = width / 2 + 0.025
+    const louverH = Math.min(1.4, height * 0.42)
+    const louverD = Math.min(1.8, depth * 0.6)
+    const louverY = height * 0.54
+    const [vx, vz] = local(side, 0)
+    builder.addOrientedBox('metal', vec3(vx, louverY, vz), [0.05, louverH, louverD], u, w)
+    const slats = 6
+    for (let i = 0; i < slats; i++) {
+      const [sx, sz] = local(side + 0.025, 0)
+      builder.addOrientedBox(
+        'metal',
+        vec3(sx, louverY - louverH / 2 + 0.12 + (i * (louverH - 0.24)) / (slats - 1), sz),
+        [0.04, 0.05, louverD - 0.1],
+        u,
+        w,
+      )
+    }
+
+    // 屋顶排风筒 + 防雨帽
+    const [rx, rz] = local(-width * 0.22, -depth * 0.18)
+    const ventBase = height + 0.29
+    builder.addPrism('metal', rx, rz, 0.16, ventBase, ventBase + 0.5, 8)
+    builder.addTaperPrism('metal', rx, rz, 0.16, 0.24, ventBase + 0.5, ventBase + 0.58, 8)
+  })
 }
 
 /**
@@ -1454,6 +2166,8 @@ export function buildBuildingRoof(
   if (cfg.frontFace == null && options.frontFaceIndex != null) cfg.frontFace = options.frontFaceIndex
 
   const builder = new RoofBuilder(options.triangleBudget ?? ROOF_TRIANGLE_BUDGET)
+  // 基础设施默认按外轮廓布置；椭圆屋顶改到内圈，避免步道/护栏穿过内檐墙
+  let infrastructureRing = ring
 
   switch (cfg.type) {
     case 'lattice': {
@@ -1488,6 +2202,7 @@ export function buildBuildingRoof(
           builder.addRingHorizontal('wall', inner, rimOuter, rimHeight, true)
         })
         addRoofEquipment(builder, inner, cfg)
+        infrastructureRing = inner
       } else {
         addRoofEquipment(builder, ring, cfg)
       }
@@ -1523,7 +2238,7 @@ export function buildBuildingRoof(
   }
 
   // 屋面基础设施（步道/护栏/透气管/检修口/避雷针）对所有类型统一追加
-  builder.withPart('infrastructure', () => addRoofInfrastructure(builder, ring, cfg))
+  builder.withPart('infrastructure', () => addRoofInfrastructure(builder, infrastructureRing, cfg))
 
   if (builder.triangles === 0) return null
 
@@ -1533,7 +2248,20 @@ export function buildBuildingRoof(
   for (const key of ROOF_PART_KEYS) {
     const geometry = builder.toGeometry(key)
     if (!geometry) continue
-    const material = getRoofMaterial(cfg.parts[key], ROOF_PART_DEPTH_BIAS[key])
+    // 屋顶墙体构件统一米白花岗岩；光伏板挂电池片贴图；银色金属件挂拉丝贴图；
+    // 屋面板砾石细节仍受「材质细节」开关控制
+    const detailKey = ROOF_GRANITE_PARTS.has(key)
+      ? 'roof-granite'
+      : key === 'solar'
+        ? 'roof-solar'
+        : key === 'silverMetal'
+          ? 'roof-metal'
+          : key === 'paintedWhite'
+            ? 'roof-painted'
+            : options.materialDetail && key === 'deck'
+              ? 'roof-ballast'
+              : 'off'
+    const material = getRoofMaterial(cfg.parts[key], ROOF_PART_DEPTH_BIAS[key], detailKey)
     const mesh = new THREE.Mesh(geometry, material)
     mesh.name = `${ROOF_GROUP_NAME}:${key}`
     mesh.userData.isBuildingRoof = true

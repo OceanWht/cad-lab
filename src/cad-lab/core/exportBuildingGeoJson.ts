@@ -5,6 +5,8 @@
  * - 顶层 `webmapBuilding.schemaVersion === 'webmap-building/1'`；
  * - 坐标为局部米制，原点取建筑平面中心，y 轴与 CAD 图纸 y 轴同向；
  * - 墙体为 `MultiPolygon`，直接取 `buildWallGeometry` 的墙带边界，不重算 offset / miter；
+ * - 白膜墙（未设门窗类型 / 门图层的室内墙）沿 `curtain.massingCenterlines` 逐段拉薄墙带，
+ *   并入同一份墙体 `MultiPolygon`，保证编辑器里的室内结构与 cad-lab 预览一致；
  * - 楼板为独立 `Polygon`（内环即内院），未绘制轮廓时不输出；
  * - 几何相同的楼层用 `levels[].geometryRef` 指向首个楼层，不重复输出几何。
  *
@@ -25,6 +27,7 @@ import {
   DEFAULT_FRAME_DEPTH,
   DEFAULT_GLASS_GAP,
   DEFAULT_GLASS_THICKNESS,
+  DEFAULT_MASSING_THICKNESS,
   DEFAULT_MULLION_SPACING,
   DEFAULT_MULLION_WIDTH,
   DEFAULT_TRANSOM_HEIGHT,
@@ -137,6 +140,11 @@ export interface BuildingPackageFeatureProperties {
   buildingId: string
   levelId: string
   role: 'walls' | 'slab' | 'opening'
+  /**
+   * 室内墙标记：白膜墙单独成一条 walls 要素导出，
+   * 编辑器据此用默认墙体材质渲染，不套建筑外立面。
+   */
+  interior?: boolean
   /** 门窗：门 / 窗 */
   openingKind?: 'door' | 'window'
   /** 墙体：层高（米） */
@@ -214,6 +222,8 @@ export interface BuildingPackageStats {
   windowCount: number
   /** 导出的玻璃幕墙中心线数量（按唯一几何计） */
   curtainCount: number
+  /** 并入墙体多边形的白膜墙段数（按唯一几何计） */
+  massingWallCount: number
 }
 
 /** 导出结果 */
@@ -297,6 +307,35 @@ function wallBandToPolygons(
   return outerRing.length === 0 ? [] : [outerRing]
 }
 
+/**
+ * 把一条白膜墙中心线转成墙带多边形。
+ *
+ * cad-lab 的白膜墙是沿中心线拉出的通高薄板（`buildCurtainWallGeometry` 的 plain 模式：
+ * 逐段一个长方体，端头不斜接），因此这里按同一口径还原成矩形墙带，
+ * 不参与 miter，保证导出与 cad-lab 预览的室内结构一致。
+ */
+function massingLineToPolygon(
+  line: CurtainLine,
+  thickness: number,
+  origin: { x: number; y: number },
+): number[][][] {
+  const dx = line.b.x - line.a.x
+  const dy = line.b.y - line.a.y
+  const length = Math.hypot(dx, dy)
+  if (!(length > 0) || !(thickness > 0)) return []
+  // 中心线法线方向的半墙厚偏移，法线取 (-dy, dx) / length
+  const offsetX = (-dy / length) * (thickness / 2)
+  const offsetY = (dx / length) * (thickness / 2)
+  const loop = [
+    { x: line.a.x + offsetX, y: line.a.y + offsetY },
+    { x: line.b.x + offsetX, y: line.b.y + offsetY },
+    { x: line.b.x - offsetX, y: line.b.y - offsetY },
+    { x: line.a.x - offsetX, y: line.a.y - offsetY },
+  ]
+  const outerRing = toRing(loop, origin, true)
+  return outerRing.length === 0 ? [] : [outerRing]
+}
+
 /** 收集所有楼层的平面包围盒（米） */
 function collectBounds(floors: ReadonlyArray<FloorExportInput>): {
   minX: number
@@ -308,20 +347,19 @@ function collectBounds(floors: ReadonlyArray<FloorExportInput>): {
   let minY = Infinity
   let maxX = -Infinity
   let maxY = -Infinity
-  for (const floor of floors) {
-    const bounds = floor.walls.bounds
-    if (!(bounds.maxX > bounds.minX) || !(bounds.maxY > bounds.minY)) continue
+  /** 并入一份有效包围盒；退化包围盒（单线 / 空几何）直接忽略 */
+  const expand = (bounds: { minX: number; minY: number; maxX: number; maxY: number }): void => {
+    if (!(bounds.maxX > bounds.minX) || !(bounds.maxY > bounds.minY)) return
     minX = Math.min(minX, bounds.minX)
     minY = Math.min(minY, bounds.minY)
     maxX = Math.max(maxX, bounds.maxX)
     maxY = Math.max(maxY, bounds.maxY)
-    // 幕墙可能比墙体更靠外，原点必须覆盖，否则局部坐标会整体偏移
-    if (floor.curtain) {
-      minX = Math.min(minX, floor.curtain.bounds.minX)
-      minY = Math.min(minY, floor.curtain.bounds.minY)
-      maxX = Math.max(maxX, floor.curtain.bounds.maxX)
-      maxY = Math.max(maxY, floor.curtain.bounds.maxY)
-    }
+  }
+  for (const floor of floors) {
+    expand(floor.walls.bounds)
+    // 幕墙 / 白膜墙可能比墙体更靠外；白膜墙还可能独自构成整层几何，
+    // 因此不能因为墙体包围盒退化就跳过本层的幕墙包围盒
+    if (floor.curtain) expand(floor.curtain.bounds)
   }
   return { minX, minY, maxX, maxY }
 }
@@ -595,7 +633,9 @@ export function buildBuildingPackageGeoJson(input: BuildingExportInput): Buildin
   if (!buildingId) throw new Error('建筑 id 不能为空')
   if (floors.length === 0) throw new Error('没有可导出的楼层，请先生成楼层模型')
   const hasWall = floors.some((floor) => floor.walls.segmentCount > 0 && floor.walls.positions.length > 0)
-  if (!hasWall) throw new Error('没有可导出的墙体几何，请先生成楼层模型')
+  // 白膜墙是室内墙的主力：整栋都没有实体墙时它们可以独自构成楼层几何
+  const hasMassing = floors.some((floor) => (floor.curtain?.massingCenterlines.length ?? 0) > 0)
+  if (!hasWall && !hasMassing) throw new Error('没有可导出的墙体几何，请先生成楼层模型')
   if (!(params.floorSpacing > 0)) throw new Error(`层间距必须为正数：${params.floorSpacing}`)
 
   const bounds = collectBounds(floors)
@@ -615,6 +655,7 @@ export function buildBuildingPackageGeoJson(input: BuildingExportInput): Buildin
   let doorCount = 0
   let windowCount = 0
   let curtainCount = 0
+  let massingWallCount = 0
 
   const rings = slabRings(input.slabOutline)
   // 楼板 Polygon 第一环为外轮廓（逆时针），其余环为内院洞口（顺时针）
@@ -657,30 +698,68 @@ export function buildBuildingPackageGeoJson(input: BuildingExportInput): Buildin
       const band = wallBandToPolygons(wallRing, origin)
       if (band.length > 0) polygons.push(band)
     }
+    // 白膜墙（未设门窗类型 / 门图层的墙线）：cad-lab 只把它们记在 curtain.massingCenterlines，
+    // 单独成一条 interior walls 要素导出。不能并进外立面墙体：
+    // 编辑器会把整份 walls MultiPolygon 套上立面贴图，室内墙跟着变成外立面材质。
+    const massingPolygons: number[][][][] = []
+    for (const line of floor.curtain?.massingCenterlines ?? []) {
+      const band = massingLineToPolygon(line, DEFAULT_MASSING_THICKNESS, origin)
+      if (band.length > 0) {
+        massingPolygons.push(band)
+        massingWallCount += 1
+      }
+    }
     wallVertices += Math.floor(floor.walls.positions.length / 3)
-    if (polygons.length === 0) return
-    features.push({
-      type: 'Feature',
-      geometry: { type: 'MultiPolygon', coordinates: polygons },
-      properties: {
-        id: `B-${buildingId}-${levelId}-walls`,
-        type: 'BUILDING_EXTERIOR',
-        name: `${name} ${levelId}`,
-        buildingId,
-        levelId,
-        role: 'walls',
-        height: params.wallHeight,
-        elevation,
-        material,
-        render3d: {
-          baseColor: material.color,
-          metalness: material.metalness,
-          roughness: material.roughness,
-          opacity: 1,
-          transparent: false,
+    if (polygons.length > 0) {
+      features.push({
+        type: 'Feature',
+        geometry: { type: 'MultiPolygon', coordinates: polygons },
+        properties: {
+          id: `B-${buildingId}-${levelId}-walls`,
+          type: 'BUILDING_EXTERIOR',
+          name: `${name} ${levelId}`,
+          buildingId,
+          levelId,
+          role: 'walls',
+          height: params.wallHeight,
+          elevation,
+          material,
+          render3d: {
+            baseColor: material.color,
+            metalness: material.metalness,
+            roughness: material.roughness,
+            opacity: 1,
+            transparent: false,
+          },
         },
-      },
-    })
+      })
+    }
+    if (massingPolygons.length > 0) {
+      features.push({
+        type: 'Feature',
+        geometry: { type: 'MultiPolygon', coordinates: massingPolygons },
+        properties: {
+          id: `B-${buildingId}-${levelId}-walls-interior`,
+          type: 'BUILDING_EXTERIOR',
+          name: `${name} ${levelId} 室内墙`,
+          buildingId,
+          levelId,
+          role: 'walls',
+          // 室内墙：导入后按默认墙体材质渲染，不套立面 / 底座 / 屋顶 / 大门
+          interior: true,
+          height: params.wallHeight,
+          elevation,
+          material,
+          render3d: {
+            baseColor: material.color,
+            metalness: material.metalness,
+            roughness: material.roughness,
+            opacity: 1,
+            transparent: false,
+          },
+        },
+      })
+    }
 
     // 楼板与墙体同属一份楼层几何：共享 geometryRef 的楼层复用 f0 的楼板
     if (slabCoords.length > 0) {
@@ -789,6 +868,7 @@ export function buildBuildingPackageGeoJson(input: BuildingExportInput): Buildin
       doorCount,
       windowCount,
       curtainCount,
+      massingWallCount,
     },
   }
 }

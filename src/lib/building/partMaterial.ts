@@ -32,6 +32,8 @@ export const ROOF_PART_KEYS: readonly RoofPartKey[] = [
   'skylightFrame',
   'equipment',
   'solar',
+  'silverMetal',
+  'paintedWhite',
   'zonePad',
   'infrastructure',
 ]
@@ -74,6 +76,8 @@ export const ROOF_PART_OPTIONS: ReadonlyArray<PartOption<RoofPartKey>> = [
   { key: 'skylightFrame', label: '天窗压条' },
   { key: 'equipment', label: '屋面设备' },
   { key: 'solar', label: '光伏板' },
+  { key: 'silverMetal', label: '银色金属件' },
+  { key: 'paintedWhite', label: '白色漆面件' },
   { key: 'zonePad', label: '设备区平台' },
   { key: 'infrastructure', label: '步道/护栏' },
 ]

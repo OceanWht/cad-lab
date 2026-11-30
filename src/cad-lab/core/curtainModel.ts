@@ -27,10 +27,12 @@ import { distance } from './geometry'
 import { pushBox } from './openingModel'
 import * as THREE from 'three'
 
-/** 幕墙材质组：0 铝合金框（竖梃 / 横档），1 玻璃，2 白膜墙 */
+/** 幕墙材质组：0 铝合金框（竖梃 / 横档），1 玻璃，2 外墙白膜，3 内部白膜墙 */
 export const CURTAIN_FRAME_GROUP = 0
 export const CURTAIN_GLASS_GROUP = 1
 export const CURTAIN_MASSING_GROUP = 2
+/** 内部白膜墙：不铺立面墙皮，保持白模 */
+export const CURTAIN_MASSING_INTERIOR_GROUP = 3
 
 /** 铝合金框颜色 / 玻璃颜色（与门窗构件的玻璃保持同一色系） / 白膜墙颜色 */
 export const CURTAIN_FRAME_COLOR = 0x8f98a3
@@ -115,8 +117,10 @@ export interface CurtainWallGeometry {
   frames: Float32Array
   /** 玻璃顶点（三角形列表） */
   glass: Float32Array
-  /** 白膜墙顶点（三角形列表）：沿窗线拉出的薄墙，无框料、无玻璃 */
+  /** 白膜墙顶点（三角形列表）：沿窗线拉出的薄墙，无框料、无玻璃；外墙铺立面墙皮 */
   massing: Float32Array
+  /** 内部白膜墙顶点：与外墙分开成组，保持白模、不铺立面墙皮 */
+  massingInterior: Float32Array
   /** 平面包围盒（米） */
   bounds: { minX: number; minY: number; maxX: number; maxY: number }
   /** 幕墙中心线段数 */
@@ -156,6 +160,8 @@ export interface CurtainWallOptions {
   plain?: boolean
   /** 白膜墙厚度（米），仅 plain 模式生效 */
   massingThickness?: number
+  /** 白膜墙归属：外墙铺立面墙皮，内部墙保持白模；仅 plain 模式生效 */
+  massingKind?: 'exterior' | 'interior'
   /** 白膜墙起始标高（米），仅 plain 模式生效；用于在门洞上方补过梁等局部墙段 */
   base?: number
 }
@@ -335,6 +341,8 @@ export function buildCurtainWallGeometry(
   const frames: number[] = []
   const glass: number[] = []
   const massing: number[] = []
+  const massingInterior: number[] = []
+  const massingTarget = options.massingKind === 'interior' ? massingInterior : massing
   const centerlines: CurtainLine[] = []
   const massingCenterlines: CurtainLine[] = []
   let totalLength = 0
@@ -358,7 +366,7 @@ export function buildCurtainWallGeometry(
     if (plain) {
       // 白膜墙：沿中心线一片通高薄板，不做开间划分，也不生成框料与玻璃
       pushBox(
-        massing,
+        massingTarget,
         [(ax + bx) / 2, massingBase + height / 2, (az + bz) / 2],
         u,
         v,
@@ -430,13 +438,15 @@ export function buildCurtainWallGeometry(
     centerlines.push({ a: { x: ax, y: az }, b: { x: bx, y: bz } })
   }
 
-  if (frames.length === 0 && glass.length === 0 && massing.length === 0) return null
+  if (frames.length === 0 && glass.length === 0 && massing.length === 0 && massingInterior.length === 0) {
+    return null
+  }
 
   let minX = Infinity
   let minY = Infinity
   let maxX = -Infinity
   let maxY = -Infinity
-  for (const source of [frames, glass, massing]) {
+  for (const source of [frames, glass, massing, massingInterior]) {
     for (let index = 0; index < source.length; index += 3) {
       const x = source[index]
       const z = source[index + 2]
@@ -451,6 +461,7 @@ export function buildCurtainWallGeometry(
     frames: new Float32Array(frames),
     glass: new Float32Array(glass),
     massing: new Float32Array(massing),
+    massingInterior: new Float32Array(massingInterior),
     bounds: { minX, minY, maxX, maxY },
     segmentCount: centerlines.length + massingCenterlines.length,
     totalLength,
@@ -518,6 +529,7 @@ export function mergeCurtainGeometries(
     frames: concat((part) => part.frames),
     glass: concat((part) => part.glass),
     massing: concat((part) => part.massing),
+    massingInterior: concat((part) => part.massingInterior),
     bounds: { minX, minY, maxX, maxY },
     segmentCount,
     totalLength,
@@ -537,6 +549,60 @@ export function curtainCenterlines(
 ): CurtainLine[] {
   if (!geometry) return []
   return [...geometry.centerlines, ...geometry.massingCenterlines]
+}
+
+/** 点到线段的距离（米） */
+function distanceToSegment(
+  point: CadPoint,
+  a: CadPoint,
+  b: CadPoint,
+): number {
+  const dx = b.x - a.x
+  const dy = b.y - a.y
+  const lengthSq = dx * dx + dy * dy
+  if (lengthSq <= 0) return Math.hypot(point.x - a.x, point.y - a.y)
+  const t = Math.max(
+    0,
+    Math.min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / lengthSq),
+  )
+  return Math.hypot(point.x - (a.x + dx * t), point.y - (a.y + dy * t))
+}
+
+/**
+ * 判断一条白膜墙中心线是否属于外墙。
+ *
+ * 外墙沿建筑外轮廓布置，中心线中点离轮廓边不超过 `tolerance`，
+ * 且方向与最近轮廓边近似平行；贴边但垂直于轮廓的内部隔墙不会被误判。
+ * 没有轮廓时一律视为内部墙，避免把内墙当成外墙铺立面墙皮。
+ */
+export function isOutlineWall(
+  line: CurtainLine,
+  ring: readonly CadPoint[],
+  tolerance: number,
+): boolean {
+  if (ring.length < 2) return false
+  const dx = line.b.x - line.a.x
+  const dy = line.b.y - line.a.y
+  const length = Math.hypot(dx, dy)
+  if (length <= 0) return false
+  const ux = dx / length
+  const uy = dy / length
+  const mid = { x: (line.a.x + line.b.x) / 2, y: (line.a.y + line.b.y) / 2 }
+  let best = Infinity
+  let bestDot = 0
+  for (let index = 0; index < ring.length; index += 1) {
+    const a = ring[index]
+    const b = ring[(index + 1) % ring.length]
+    const d = distanceToSegment(mid, a, b)
+    if (d >= best) continue
+    const ex = b.x - a.x
+    const ey = b.y - a.y
+    const edgeLength = Math.hypot(ex, ey)
+    if (edgeLength <= 0) continue
+    best = d
+    bestDot = Math.abs((ux * ex + uy * ey) / edgeLength)
+  }
+  return best <= tolerance && bestDot >= 0.94
 }
 
 /**
@@ -589,23 +655,34 @@ export function cutCurtainLines(
 /** 幕墙顶点总数（顶点 = 3 个浮点数），含白膜墙 */
 export function curtainVertexCount(geometry: CurtainWallGeometry | null | undefined): number {
   if (!geometry) return 0
-  return (geometry.frames.length + geometry.glass.length + geometry.massing.length) / 3
+  return (
+    (geometry.frames.length +
+      geometry.glass.length +
+      geometry.massing.length +
+      geometry.massingInterior.length) /
+    3
+  )
 }
 
-/** 幕墙 three 几何：铝框在前、玻璃其次、白膜墙最后，按材质组切分 */
+/** 幕墙 three 几何：铝框在前、玻璃其次、外墙白膜墙再次、内部白膜墙最后，按材质组切分 */
 export function createCurtainBufferGeometry(curtain: CurtainWallGeometry): THREE.BufferGeometry {
   const positions = new Float32Array(
-    curtain.frames.length + curtain.glass.length + curtain.massing.length,
+    curtain.frames.length +
+      curtain.glass.length +
+      curtain.massing.length +
+      curtain.massingInterior.length,
   )
   positions.set(curtain.frames, 0)
   positions.set(curtain.glass, curtain.frames.length)
   positions.set(curtain.massing, curtain.frames.length + curtain.glass.length)
+  positions.set(curtain.massingInterior, curtain.frames.length + curtain.glass.length + curtain.massing.length)
   const geometry = new THREE.BufferGeometry()
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
   geometry.computeVertexNormals()
   const frameCount = curtain.frames.length / 3
   const glassCount = curtain.glass.length / 3
   const massingCount = curtain.massing.length / 3
+  const interiorCount = curtain.massingInterior.length / 3
   let offset = 0
   if (frameCount > 0) {
     geometry.addGroup(offset, frameCount, CURTAIN_FRAME_GROUP)
@@ -617,6 +694,10 @@ export function createCurtainBufferGeometry(curtain: CurtainWallGeometry): THREE
   }
   if (massingCount > 0) {
     geometry.addGroup(offset, massingCount, CURTAIN_MASSING_GROUP)
+    offset += massingCount
+  }
+  if (interiorCount > 0) {
+    geometry.addGroup(offset, interiorCount, CURTAIN_MASSING_INTERIOR_GROUP)
   }
   geometry.computeBoundingSphere()
   return geometry
@@ -656,9 +737,12 @@ export function createCurtainMaterials(): THREE.MeshStandardMaterial[] {
     envMapIntensity: 0.6,
     side: THREE.FrontSide,
   })
+  // 内部白膜墙：与外墙同一观感，但单独成组，立面墙皮只铺外墙
+  const massingInterior = massing.clone()
   frame.userData.baseColor = frameColor.clone()
   glass.userData.baseColor = glassColor.clone()
   massing.userData.baseColor = massingColor.clone()
-  return [frame, glass, massing]
+  massingInterior.userData.baseColor = massingColor.clone()
+  return [frame, glass, massing, massingInterior]
 }
 

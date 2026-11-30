@@ -35,6 +35,7 @@ import {
   CURTAIN_FRAME_GROUP,
   CURTAIN_GLASS_GROUP,
   CURTAIN_MASSING_GROUP,
+  CURTAIN_MASSING_INTERIOR_GROUP,
   type CurtainWallGeometry,
 } from './curtainModel'
 
@@ -179,6 +180,7 @@ export function buildBuildingExportScene(
   let curtainFrameVertices = 0
   let curtainGlassVertices = 0
   let curtainMassingVertices = 0
+  let curtainMassingInteriorVertices = 0
   for (const floor of floors) {
     wallVertices += floor.walls.positions.length
     if (floor.slab) slabVertices += floor.slab.positions.length
@@ -186,6 +188,7 @@ export function buildBuildingExportScene(
       curtainFrameVertices += floor.curtain.frames.length
       curtainGlassVertices += floor.curtain.glass.length
       curtainMassingVertices += floor.curtain.massing.length
+      curtainMassingInteriorVertices += floor.curtain.massingInterior.length
     }
   }
   if (wallVertices === 0) throw new Error('没有可导出的墙体几何，请先生成楼层模型')
@@ -196,6 +199,8 @@ export function buildBuildingExportScene(
   const bakedCurtainGlass = curtainGlassVertices > 0 ? new Float32Array(curtainGlassVertices) : null
   const bakedCurtainMassing =
     curtainMassingVertices > 0 ? new Float32Array(curtainMassingVertices) : null
+  const bakedCurtainMassingInterior =
+    curtainMassingInteriorVertices > 0 ? new Float32Array(curtainMassingInteriorVertices) : null
   // 门窗构件按材质分桶烘焙：每层顶点按各自标高抬高后再汇入同一个桶
   const bakedOpenings = emptyOpeningBuckets()
   let doorCount = 0
@@ -207,6 +212,7 @@ export function buildBuildingExportScene(
   let curtainFrameCursor = 0
   let curtainGlassCursor = 0
   let curtainMassingCursor = 0
+  let curtainMassingInteriorCursor = 0
   for (let index = 0; index < floors.length; index += 1) {
     const offsetY = floorElevation(index, params)
     wallCursor = appendShifted(bakedWalls, wallCursor, floors[index].walls.positions, offsetY)
@@ -241,6 +247,14 @@ export function buildBuildingExportScene(
           offsetY,
         )
       }
+      if (bakedCurtainMassingInterior) {
+        curtainMassingInteriorCursor = appendShifted(
+          bakedCurtainMassingInterior,
+          curtainMassingInteriorCursor,
+          curtain.massingInterior,
+          offsetY,
+        )
+      }
       curtainSegments += curtain.segmentCount
       curtainPanels += curtain.paneCount
     }
@@ -265,7 +279,10 @@ export function buildBuildingExportScene(
 
   // 三类顶点可能只有其一（例如全部是白膜墙），缺失的用空数组占位，assemble 会跳过空网格
   const hasCurtain =
-    bakedCurtainFrames !== null || bakedCurtainGlass !== null || bakedCurtainMassing !== null
+    bakedCurtainFrames !== null ||
+    bakedCurtainGlass !== null ||
+    bakedCurtainMassing !== null ||
+    bakedCurtainMassingInterior !== null
 
   return assemble(
     bakedWalls,
@@ -281,6 +298,7 @@ export function buildBuildingExportScene(
           frames: bakedCurtainFrames ?? new Float32Array(0),
           glass: bakedCurtainGlass ?? new Float32Array(0),
           massing: bakedCurtainMassing ?? new Float32Array(0),
+          massingInterior: bakedCurtainMassingInterior ?? new Float32Array(0),
         }
       : null,
     curtainSegments > 0 ? { segments: curtainSegments, panels: curtainPanels } : null,
@@ -385,7 +403,12 @@ function assemble(
   floors: FloorRecord[] | null,
   slabThickness: number | null,
   openingCounts: { doors: number; windows: number },
-  curtainRaw: { frames: Float32Array; glass: Float32Array; massing: Float32Array } | null,
+  curtainRaw: {
+    frames: Float32Array
+    glass: Float32Array
+    massing: Float32Array
+    massingInterior: Float32Array
+  } | null,
   curtainCounts: { segments: number; panels: number } | null,
   decor: ReadonlyArray<{ object: THREE.Object3D; elevation: number }>,
 ): FloorExportPayload {
@@ -468,6 +491,11 @@ function assemble(
       { name: 'curtain-frames', positions: curtainRaw.frames, materialIndex: CURTAIN_FRAME_GROUP },
       { name: 'curtain-glass', positions: curtainRaw.glass, materialIndex: CURTAIN_GLASS_GROUP },
       { name: 'curtain-massing', positions: curtainRaw.massing, materialIndex: CURTAIN_MASSING_GROUP },
+      {
+        name: 'curtain-massing-interior',
+        positions: curtainRaw.massingInterior,
+        materialIndex: CURTAIN_MASSING_INTERIOR_GROUP,
+      },
     ]
     for (const part of curtainParts) {
       if (part.positions.length === 0) continue

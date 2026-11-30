@@ -7,6 +7,7 @@ import type { NormalizedBuildingParams } from '../cad-lab/core/buildingModel'
 import type { ProceduralKitAppearance } from '../adapter/proceduralKit'
 import type { WallSegment } from '../cad-lab/core/wallModel'
 import { buildWallGeometry } from '../cad-lab/core/wallModel'
+import { buildCurtainWallGeometry } from '../cad-lab/core/curtainModel'
 import { createLineSegment, type SlabOutline } from '../cad-lab/core/slabOutline'
 
 /** 构造一条米制墙中心线 */
@@ -336,6 +337,72 @@ describe('建筑包 GeoJSON 导出', () => {
     })
     expect(building.levels[1].appearance?.podium).toBeUndefined()
     expect(building.levels[1].appearance?.entranceGates).toBeUndefined()
+  })
+
+  it('白膜墙单独导成室内墙要素，共享几何的楼层只导出一份', () => {
+    const walls = buildWallGeometry(squareSegments(10), { height: 2.8, miterLimit: 4 }, 1)
+    // 白膜墙：室内一道 6m 长的墙线，cad-lab 按 0.12m 薄墙拉板
+    const curtain = buildCurtainWallGeometry(
+      [{ a: { x: 2, y: 2 }, b: { x: 8, y: 2 } }],
+      1,
+      { height: 2.8, plain: true },
+    )
+    const result = buildBuildingPackageGeoJson({
+      buildingId: 'B8',
+      name: '室内墙楼',
+      floors: [
+        { levelId: 'f0', walls, curtain },
+        { levelId: 'f1', walls, curtain },
+      ],
+      slabOutline: null,
+      params: PARAMS,
+      material: MATERIAL,
+    })
+
+    // 只有 f0 输出几何：外立面墙 1 条 + 室内墙 1 条，彼此独立成要素
+    expect(result.geojson.features).toHaveLength(2)
+    const [wallsFeature, interiorFeature] = result.geojson.features
+    expect(wallsFeature.properties.id).toBe('B-B8-f0-walls')
+    expect(wallsFeature.properties.interior).toBeUndefined()
+    expect(interiorFeature.properties.id).toBe('B-B8-f0-walls-interior')
+    expect(interiorFeature.properties.interior).toBe(true)
+    if (interiorFeature.geometry.type !== 'MultiPolygon') throw new Error('unreachable')
+    expect(interiorFeature.geometry.coordinates).toHaveLength(1)
+    // 矩形墙带：6m 长 × 0.12m 厚
+    expect(Math.abs(ringArea(interiorFeature.geometry.coordinates[0][0]))).toBeCloseTo(6 * 0.12, 3)
+    expect(result.stats.massingWallCount).toBe(1)
+    expect(result.stats.curtainCount).toBe(0)
+  })
+
+  it('整栋只有白膜墙时也能导出，原点取自白膜墙包围盒', () => {
+    const empty = buildWallGeometry([], { height: 2.8, miterLimit: 4 }, 1)
+    const curtain = buildCurtainWallGeometry(
+      [
+        { a: { x: 0, y: 0 }, b: { x: 10, y: 0 } },
+        { a: { x: 10, y: 0 }, b: { x: 10, y: 10 } },
+        { a: { x: 10, y: 10 }, b: { x: 0, y: 10 } },
+        { a: { x: 0, y: 10 }, b: { x: 0, y: 0 } },
+      ],
+      1,
+      { height: 2.8, plain: true },
+    )
+    const result = buildBuildingPackageGeoJson({
+      buildingId: 'B9',
+      name: '纯白膜楼',
+      floors: [{ levelId: 'f0', walls: empty, curtain }],
+      slabOutline: null,
+      params: { ...PARAMS, floorCount: 1 },
+      material: MATERIAL,
+    })
+
+    const building = result.geojson.webmapBuilding.buildings[0]
+    // 白膜墙按半墙厚外扩，包围盒中心仍是 5,5
+    expect(building.origin.x).toBeCloseTo(5, 6)
+    expect(building.origin.y).toBeCloseTo(5, 6)
+    const feature = result.geojson.features[0]
+    if (feature.geometry.type !== 'MultiPolygon') throw new Error('unreachable')
+    expect(feature.geometry.coordinates).toHaveLength(4)
+    expect(result.stats.massingWallCount).toBe(4)
   })
 
   it('没有墙体时拒绝导出并给出中文错误', () => {

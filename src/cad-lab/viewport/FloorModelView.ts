@@ -30,6 +30,8 @@ import {
   createCurtainMaterials,
   curtainCenterlines,
   curtainObjectKey,
+  CURTAIN_MASSING_COLOR,
+  CURTAIN_MASSING_GROUP,
   DEFAULT_FRAME_DEPTH,
   DEFAULT_MASSING_THICKNESS,
   type CurtainWallGeometry,
@@ -45,6 +47,12 @@ import { boxProjectUvs } from '../core/surfaceUv'
 import { wallVertexShade } from '../core/surfaceShade'
 import { createSkyTexture, HORIZON_COLOR, SKY_GROUND_COLOR } from './skyTexture'
 import { createPlasterTextures, type PlasterTextures } from './surfaceTextures'
+import { setMaxTextureAnisotropy } from '../../lib/view3d/materials/textureFactory'
+import { ensureFacadeUv1 } from '../../lib/facade/facadeFaceTiling'
+import {
+  applyFacadeWallSkin,
+  type FacadeWallSkin,
+} from '../../adapter/facadeSkin'
 
 /**
  * 面光源的 LTC 查找表全局只需初始化一次。
@@ -260,7 +268,7 @@ export class FloorModelView {
    */
   private proceduralDecor: Array<{ object: THREE.Object3D; floorIndex: number }> = []
   /** 墙面立面贴图；null 表示使用默认石膏墙面 */
-  private facadeWallTexture: THREE.Texture | null = null
+  private facadeWallSkin: FacadeWallSkin | null = null
   /** 逐层墙体材质参数，下标即楼层；未单独设置过的层沿用全局材质 */
   private floorMaterials: WallMaterialParams[] = []
   /** 当前建筑的楼层参数；为 null 表示尚未生成 */
@@ -307,6 +315,8 @@ export class FloorModelView {
     this.skyTexture = createSkyTexture()
     // 表面贴图只生成一次：重建几何时不需要重新生成
     const anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy())
+    // 屋顶 / 立面细节贴图按硬件上限取各向异性，斜视墙面与屋面才不会糊成一片
+    setMaxTextureAnisotropy(anisotropy)
     this.plasterTextures = createPlasterTextures(anisotropy)
     // 同一张天空贴图既当背景又当环境光照：蓝色天光自然落到墙体上
     this.scene.background = this.skyTexture
@@ -449,24 +459,125 @@ export class FloorModelView {
   }
 
   /**
-   * 切换墙面外皮：传入立面贴图时墙带外表面改用该风格的立面 tile，
-   * 传 null 时恢复默认石膏墙面。
+   * 切换墙面外皮：传入立面墙皮时墙带外表面改用该风格的全套立面材质
+   * （颜色 / 法线 / 自发光 / ORM / 玻璃清漆），传 null 时恢复默认石膏墙面。
    *
-   * 只替换颜色贴图，并在上立面时关闭石膏法线 / 粗糙度贴图，避免两层纹理互相干扰；
-   * 贴图释放由调用方负责（同一张贴图被所有楼层共享）。
+   * 贴图释放由调用方负责（同一套贴图被所有楼层共享）。
    */
-  setWallFacadeTexture(texture: THREE.Texture | null): void {
-    this.facadeWallTexture = texture
+  setWallFacadeSkin(skin: FacadeWallSkin | null): void {
+    this.facadeWallSkin = skin
+    if (skin) {
+      // ao / roughness / metalness 共用 ORM 贴图，需要 uv1 通道
+      for (const mesh of this.wallMeshes()) ensureFacadeUv1(mesh.geometry)
+      for (const mesh of this.curtainMeshes()) this.prepareMassingUv(mesh)
+    }
     for (const material of this.wallMaterials()) {
-      material.map = texture ?? this.plasterTextures.color
-      material.normalMap = texture ? null : this.plasterTextures.normal
-      material.roughnessMap = texture ? null : this.plasterTextures.roughness
-      material.userData.facadeSkinned = texture !== null
-      material.needsUpdate = true
+      if (skin) applyFacadeWallSkin(material, skin)
+      else this.clearFacadeSkin(material)
+    }
+    // 自动生成的外墙是白膜墙（curtain 网格的材质组 2），与墙带共用同一套立面墙皮
+    for (const material of this.massingMaterials()) {
+      if (skin) applyFacadeWallSkin(material, skin)
+      else this.clearMassingSkin(material)
     }
     // 立面贴图下墙体基色取纯白，否则漆面颜色会把贴图整体染色
     this.applyWallBaseColors()
     this.invalidate()
+  }
+
+  /** 恢复默认石膏墙面材质 */
+  private clearFacadeSkin(material: THREE.MeshStandardMaterial): void {
+    material.map = this.plasterTextures.color
+    material.normalMap = this.plasterTextures.normal
+    material.normalScale.set(WALL_NORMAL_SCALE, WALL_NORMAL_SCALE)
+    material.emissiveMap = null
+    material.emissive.set(0x000000)
+    material.emissiveIntensity = 0
+    material.aoMap = null
+    material.roughnessMap = this.plasterTextures.roughness
+    material.metalnessMap = null
+    material.roughness = this.wallMaterial.roughness
+    material.metalness = this.wallMaterial.metalness
+    material.envMapIntensity = 1
+    const physical = material as THREE.MeshPhysicalMaterial
+    if (physical.isMeshPhysicalMaterial) {
+      physical.clearcoatMap = null
+      physical.clearcoat = 0
+      physical.clearcoatRoughness = 0
+      physical.ior = 1.5
+      physical.specularIntensity = 1
+    }
+    material.userData.facadeSkinned = false
+    material.needsUpdate = true
+  }
+
+  /** 当前模型的全部墙体网格（单层墙网格 + 各楼层墙网格） */
+  private wallMeshes(): THREE.Mesh[] {
+    const result: THREE.Mesh[] = []
+    if (this.wallMesh) result.push(this.wallMesh)
+    for (const group of this.floorGroups) {
+      for (const child of group.children) {
+        if (child instanceof THREE.Mesh && child.userData.floorPart === 'walls') result.push(child)
+      }
+    }
+    return result
+  }
+
+  /** 当前模型的全部幕墙 / 白膜墙网格（单层网格 + 各楼层网格） */
+  private curtainMeshes(): THREE.Mesh[] {
+    const result: THREE.Mesh[] = []
+    if (this.curtainMesh) result.push(this.curtainMesh)
+    for (const group of this.floorGroups) {
+      for (const child of group.children) {
+        if (child instanceof THREE.Mesh && child.userData.floorPart === 'curtain') result.push(child)
+      }
+    }
+    return result
+  }
+
+  /** 幕墙网格里的白膜墙材质（材质组 2）：立面墙皮铺在这一份上 */
+  private massingMaterials(): THREE.MeshStandardMaterial[] {
+    const result: THREE.MeshStandardMaterial[] = []
+    for (const mesh of this.curtainMeshes()) {
+      const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+      const material = materials[CURTAIN_MASSING_GROUP]
+      if (material instanceof THREE.MeshStandardMaterial) result.push(material)
+    }
+    return result
+  }
+
+  /**
+   * 白膜墙几何只含位置属性，套立面贴图前需要按米生成盒式投影 UV；
+   * 几何被各楼层共享，已有 uv 时直接复用，避免重复写入与无谓的 GPU 上传。
+   */
+  private prepareMassingUv(mesh: THREE.Mesh): void {
+    const geometry = mesh.geometry
+    const position = geometry.getAttribute('position')
+    if (!geometry.getAttribute('uv') && position) {
+      geometry.setAttribute(
+        'uv',
+        new THREE.BufferAttribute(boxProjectUvs(position.array as Float32Array), 2),
+      )
+    }
+    ensureFacadeUv1(geometry)
+  }
+
+  /** 恢复白膜墙的默认白色实体材质 */
+  private clearMassingSkin(material: THREE.MeshStandardMaterial): void {
+    material.map = null
+    material.normalMap = null
+    material.emissiveMap = null
+    material.emissive.set(0x000000)
+    material.emissiveIntensity = 0
+    material.aoMap = null
+    material.roughnessMap = null
+    material.metalnessMap = null
+    material.color.set(CURTAIN_MASSING_COLOR)
+    material.roughness = 0.92
+    material.metalness = 0
+    material.envMapIntensity = 0.6
+    material.userData.facadeSkinned = false
+    material.needsUpdate = true
   }
 
   /** 当前模型的全部墙体材质（单层墙网格 + 各楼层墙网格） */
@@ -489,7 +600,7 @@ export class FloorModelView {
     const dim = new THREE.Color(DIM_COLOR)
     const single = this.wallMesh?.material
     if (single instanceof THREE.MeshStandardMaterial) {
-      if (this.facadeWallTexture) single.color.setScalar(1)
+      if (this.facadeWallSkin) single.color.setScalar(1)
       else single.color.set(this.wallMaterial.color)
     }
     for (const group of this.floorGroups) {
@@ -499,7 +610,7 @@ export class FloorModelView {
         if (child.userData.floorPart !== 'walls') continue
         const material = child.material
         if (!(material instanceof THREE.MeshStandardMaterial)) continue
-        if (this.facadeWallTexture) material.color.setScalar(1)
+        if (this.facadeWallSkin) material.color.setScalar(1)
         else {
           const base = child.userData.baseColor as THREE.Color | undefined
           if (!base) continue
@@ -617,11 +728,13 @@ export class FloorModelView {
 
     // 玻璃幕墙：整栋共用同一份几何，逐层按标高复制网格
     if (edit.curtain) {
-      const curtainMesh = new THREE.Mesh(edit.curtain, createCurtainMaterials())
+      const curtainMesh = new THREE.Mesh(edit.curtain, this.createCurtainMaterialSet())
       curtainMesh.name = this.editFloor === null ? 'curtain' : `floor-${this.editFloor}-curtain`
       curtainMesh.castShadow = true
       curtainMesh.receiveShadow = true
       curtainMesh.userData.floorPart = 'curtain'
+      // 墙皮已存在时新网格同样要补齐 UV，否则重建后退回无贴图的白膜墙
+      if (this.facadeWallSkin) this.prepareMassingUv(curtainMesh)
       this.curtainMesh = curtainMesh
       this.modelRoot.add(curtainMesh)
     }
@@ -685,6 +798,20 @@ export class FloorModelView {
     // 楼板不参与楼层拾取：俯视时它铺满整个平面，否则永远命中楼板而不是墙体
     mesh.raycast = () => {}
     return mesh
+  }
+
+  /**
+   * 幕墙材质组：框料 / 玻璃 / 白膜墙。
+   *
+   * 白膜墙是自动生成建筑的外墙面，当前铺有立面墙皮时改用同一套立面材质，
+   * 保证切换立面风格后外墙立即跟着变化，而不是只有实体墙带换装。
+   */
+  private createCurtainMaterialSet(): THREE.MeshStandardMaterial[] {
+    const materials = createCurtainMaterials()
+    if (this.facadeWallSkin) {
+      applyFacadeWallSkin(materials[CURTAIN_MASSING_GROUP], this.facadeWallSkin)
+    }
+    return materials
   }
 
   /** 编辑目标几何：选中楼层优先，否则基准楼层 */
@@ -819,12 +946,13 @@ export class FloorModelView {
 
       // 玻璃幕墙：与墙体同样逐层挂载，几何共享、材质独立
       if (floorGeometry.curtain) {
-        const curtainMesh = new THREE.Mesh(floorGeometry.curtain, createCurtainMaterials())
+        const curtainMesh = new THREE.Mesh(floorGeometry.curtain, this.createCurtainMaterialSet())
         curtainMesh.name = `floor-${index}-curtain`
         curtainMesh.castShadow = true
         curtainMesh.receiveShadow = true
         curtainMesh.userData.floorIndex = index
         curtainMesh.userData.floorPart = 'curtain'
+        if (this.facadeWallSkin) this.prepareMassingUv(curtainMesh)
         group.add(curtainMesh)
       }
 
@@ -953,10 +1081,14 @@ export class FloorModelView {
     )
   }
 
-  /** 导出用的墙体表面贴图：铺了立面时只用立面贴图，否则用石膏三件套 */
+  /** 导出用的墙体表面贴图：铺了立面时只用立面墙皮，否则用石膏三件套 */
   private exportWallTextures(): WallExportTextures {
-    if (this.facadeWallTexture) {
-      return { map: this.facadeWallTexture, roughnessMap: null, normalMap: null }
+    if (this.facadeWallSkin) {
+      return {
+        map: this.facadeWallSkin.color,
+        roughnessMap: this.facadeWallSkin.orm,
+        normalMap: this.facadeWallSkin.normal,
+      }
     }
     return {
       map: this.plasterTextures.color,
@@ -967,8 +1099,8 @@ export class FloorModelView {
   }
 
   /** 墙体材质：哑光石膏质感，颜色 / 金属度 / 粗糙度由设置面板覆盖 */
-  private createWallMaterial(params: WallMaterialParams = this.wallMaterial): THREE.MeshStandardMaterial {
-    return new THREE.MeshStandardMaterial({
+  private createWallMaterial(params: WallMaterialParams = this.wallMaterial): THREE.MeshPhysicalMaterial {
+    const material = new THREE.MeshPhysicalMaterial({
       color: params.color,
       roughness: params.roughness,
       metalness: params.metalness,
@@ -984,6 +1116,9 @@ export class FloorModelView {
       vertexColors: true,
       side: THREE.FrontSide,
     })
+    // 立面墙皮在材质重建后必须重新写入，否则任何一次重建都会退回石膏墙面
+    if (this.facadeWallSkin) applyFacadeWallSkin(material, this.facadeWallSkin)
+    return material
   }
 
   /**
@@ -1037,8 +1172,9 @@ export class FloorModelView {
   /** 把一组 PBR 参数写进材质；非标准材质直接忽略 */
   private applyWallParams(material: THREE.Material | THREE.Material[] | undefined, params: WallMaterialParams): void {
     if (!(material instanceof THREE.MeshStandardMaterial)) return
-    // 已铺立面贴图的墙面忽略漆面颜色，避免把 tile 整体染色
-    if (!material.userData.facadeSkinned) material.color.set(params.color)
+    // 已铺立面墙皮时颜色 / 粗糙度 / 金属度由贴图分区决定，忽略漆面参数
+    if (material.userData.facadeSkinned) return
+    material.color.set(params.color)
     material.metalness = params.metalness
     material.roughness = params.roughness
     material.needsUpdate = true
@@ -1098,7 +1234,9 @@ export class FloorModelView {
           for (const material of child.material) {
             const base = material.userData.baseColor as THREE.Color | undefined
             if (!(material instanceof THREE.MeshStandardMaterial) || !base) continue
-            material.color.copy(base)
+            // 白膜墙铺立面墙皮后基色由纯白 + 贴图决定，不能再写回白膜墙基色
+            if (material.userData.facadeSkinned) material.color.setScalar(1)
+            else material.color.copy(base)
             if (dimmed) material.color.multiply(dim)
           }
           continue

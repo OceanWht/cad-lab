@@ -4,7 +4,7 @@
  * 该模块同时被编辑器（src/lib/view3d）与独立引擎（src/standalone-engine）引用，
  * 禁止依赖 UI 层（store / 组件）以保证两端渲染观感完全一致。
  */
-import type { FacadeFaceConfig, FacadeReliefFlags, FacadeReliefPartKey, FacadeStyle, PartMaterialConfig } from '../../shared/types'
+import type { FacadeFaceConfig, FacadeReliefFlags, FacadeReliefPartKey, FacadeStonePattern, FacadeStyle, PartMaterialConfig } from '../../shared/types'
 import {
   FACADE_PART_KEYS,
   makeFacadePartMaterials,
@@ -27,7 +27,10 @@ export function resolveFacadeTextureSize(distanceM: number): number {
 export const FACADE_CACHE_LIMIT = 64
 
 /** 当前立面档案版本（缺省视为 1） */
-export const FACADE_PROFILE_VERSION = 2
+export const FACADE_PROFILE_VERSION = 3
+
+/** 板岩石块尺寸倍数默认值（1 = 约 0.2m 层高、0.42~0.72m 块宽） */
+export const DEFAULT_FACADE_STONE_SCALE = 1
 
 export interface FacadePreset {
   label: string
@@ -63,6 +66,8 @@ export interface FacadePreset {
   envMapIntensity: number
   /** AO 强度 0~1 */
   aoStrength: number
+  /** 墙面石材样式 */
+  stonePattern: FacadeStonePattern
   /** 几何附件默认开关 */
   relief: FacadeReliefFlags
 }
@@ -77,6 +82,10 @@ export interface FacadeProfile {
   glassMetalness: number
   envMapIntensity: number
   aoStrength: number
+  /** 墙面石材样式（由风格预设决定，可在面板中切换） */
+  stonePattern: FacadeStonePattern
+  /** 板岩石块尺寸倍数（1 为默认） */
+  stoneScale: number
   relief: FacadeReliefFlags
   profileVersion: number
 }
@@ -102,6 +111,10 @@ export interface FacadeParams {
   glassMetalness: number
   envMapIntensity: number
   aoStrength: number
+  /** 墙面石材样式 */
+  stonePattern: FacadeStonePattern
+  /** 板岩石块尺寸倍数（0.5~1.6，1 为默认） */
+  stoneScale: number
   relief: FacadeReliefFlags
   /** 立面装饰各构件独立材质（颜色 / 金属度 / 粗糙度 / 贴图 / 缩放） */
   parts: Record<FacadeReliefPartKey, PartMaterialConfig>
@@ -122,7 +135,7 @@ export interface FacadeParamRange {
 export const FACADE_PARAM_RANGES = {
   bayWidth: { min: 1, max: 24, step: 0.1, unit: 'm' },
   floorHeight: { min: 1.8, max: 12, step: 0.1, unit: 'm' },
-  windowRatio: { min: 0.2, max: 0.8, step: 0.01, unit: '' },
+  windowRatio: { min: 0, max: 0.8, step: 0.01, unit: '' },
   sillHeight: { min: 0, max: 11.4, step: 0.1, unit: 'm' },
   emissiveIntensity: { min: 0, max: 1, step: 0.01, unit: '' },
   normalStrength: { min: 0, max: 1, step: 0.01, unit: '' },
@@ -136,6 +149,7 @@ export const FACADE_PARAM_RANGES = {
   glassMetalness: { min: 0, max: 1, step: 0.01, unit: '' },
   envMapIntensity: { min: 0, max: 2, step: 0.05, unit: '' },
   aoStrength: { min: 0, max: 1, step: 0.01, unit: '' },
+  stoneScale: { min: 0.5, max: 10, step: 0.1, unit: '×' },
 } as const satisfies Record<string, FacadeParamRange>
 
 export type FacadeNumericKey = keyof typeof FACADE_PARAM_RANGES
@@ -146,11 +160,23 @@ export const FACADE_STYLE_OPTIONS: Array<{ value: FacadeStyle; label: string }> 
   { value: 'office', label: '写字楼' },
   { value: 'hospital', label: '医院' },
   { value: 'curtain_wall', label: '玻璃幕墙' },
-  { value: 'concrete_punched', label: '混凝土冲孔' },
-  { value: 'brutalist_banded', label: '粗野主义横带' },
-  { value: 'brick_apartment', label: '砖混住宅' },
   { value: 'stone_office', label: '石材写字楼' },
 ]
+
+/** 石材样式选项（面板下拉使用；`none` 不出现在石材风格的可选项里） */
+export const FACADE_STONE_PATTERN_OPTIONS: Array<{ value: Exclude<FacadeStonePattern, 'none'>; label: string }> = [
+  { value: 'granite_white', label: '米白花岗岩' },
+  { value: 'granite_gray', label: '芝麻灰花岗岩' },
+  { value: 'slate_ledger', label: '青灰劈裂板岩' },
+  { value: 'crazy_paving', label: '米色乱形碎拼' },
+]
+
+const STONE_PATTERN_ORDER: FacadeStonePattern[] = ['none', ...FACADE_STONE_PATTERN_OPTIONS.map((o) => o.value)]
+
+export function normalizeStonePattern(value: unknown, fallback: FacadeStonePattern): FacadeStonePattern {
+  const s = String(value ?? '').trim() as FacadeStonePattern
+  return STONE_PATTERN_ORDER.includes(s) ? s : fallback
+}
 
 export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
   factory: {
@@ -161,7 +187,7 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     sillHeight: 1.2,
     wallColor: '#8f8b82',
     frameColor: '#4a4f55',
-    glassColor: '#74858c',
+    glassColor: '#202a2e',
     emissiveIntensity: 0,
     normalStrength: 0.7,
     windowFrameMetalness: 0.55,
@@ -169,10 +195,12 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     revealDepth: 0.08,
     slabBandHeight: 0.3,
     cornerInset: 0.3,
-    glassRoughness: 0.3,
-    glassMetalness: 0.2,
-    envMapIntensity: 0.5,
+    glassRoughness: 0.12,
+    glassMetalness: 0,
+    envMapIntensity: 1.2,
     aoStrength: 0.45,
+    // 工厂：深炭灰劈裂板岩文化石 + 浅米色宽勾缝（参考图 1）
+    stonePattern: 'slate_ledger',
     relief: { mullion: false, sill: false, cornice: true, parapet: true, balcony: false },
   },
   residential: {
@@ -183,7 +211,7 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     sillHeight: 0.9,
     wallColor: '#d9cdb8',
     frameColor: '#f2ece2',
-    glassColor: '#7f97a8',
+    glassColor: '#1c262b',
     emissiveIntensity: 0,
     normalStrength: 0.45,
     windowFrameMetalness: 0.15,
@@ -191,10 +219,12 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     revealDepth: 0.06,
     slabBandHeight: 0.15,
     cornerInset: 0.25,
-    glassRoughness: 0.15,
-    glassMetalness: 0.1,
-    envMapIntensity: 0.6,
+    glassRoughness: 0.08,
+    glassMetalness: 0,
+    envMapIntensity: 1.5,
     aoStrength: 0.4,
+    // 居民楼：米白细颗粒花岗岩（参考图 2）
+    stonePattern: 'granite_white',
     relief: { mullion: false, sill: true, cornice: false, parapet: false, balcony: false },
   },
   office: {
@@ -205,7 +235,7 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     sillHeight: 0.35,
     wallColor: '#5c6a73',
     frameColor: '#8f99a0',
-    glassColor: '#4e7c94',
+    glassColor: '#141c21',
     emissiveIntensity: 0,
     normalStrength: 0.3,
     windowFrameMetalness: 0.45,
@@ -213,10 +243,11 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     revealDepth: 0.05,
     slabBandHeight: 0.2,
     cornerInset: 0.3,
-    glassRoughness: 0.08,
-    glassMetalness: 0.5,
-    envMapIntensity: 1,
+    glassRoughness: 0.05,
+    glassMetalness: 0.04,
+    envMapIntensity: 1.8,
     aoStrength: 0.35,
+    stonePattern: 'none',
     relief: { mullion: true, sill: false, cornice: true, parapet: true, balcony: false },
   },
   hospital: {
@@ -227,7 +258,7 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     sillHeight: 1,
     wallColor: '#eef1ee',
     frameColor: '#c6d4d1',
-    glassColor: '#6fa3ad',
+    glassColor: '#1e2a2e',
     emissiveIntensity: 0,
     normalStrength: 0.4,
     windowFrameMetalness: 0.25,
@@ -235,10 +266,12 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     revealDepth: 0.05,
     slabBandHeight: 0.2,
     cornerInset: 0.3,
-    glassRoughness: 0.15,
-    glassMetalness: 0.1,
-    envMapIntensity: 0.6,
+    glassRoughness: 0.1,
+    glassMetalness: 0,
+    envMapIntensity: 1.4,
     aoStrength: 0.35,
+    // 医院：芝麻灰花岗岩（参考图 3）
+    stonePattern: 'granite_gray',
     relief: { mullion: false, sill: true, cornice: false, parapet: false, balcony: false },
   },
   curtain_wall: {
@@ -249,7 +282,7 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     sillHeight: 0.15,
     wallColor: '#2b2f33',
     frameColor: '#3a4045',
-    glassColor: '#1f2a33',
+    glassColor: '#0f1518',
     emissiveIntensity: 0,
     normalStrength: 0.15,
     windowFrameMetalness: 0.7,
@@ -257,10 +290,11 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     revealDepth: 0.04,
     slabBandHeight: 0.25,
     cornerInset: 0.3,
-    glassRoughness: 0.05,
-    glassMetalness: 0.9,
-    envMapIntensity: 1.2,
+    glassRoughness: 0.03,
+    glassMetalness: 0.06,
+    envMapIntensity: 2,
     aoStrength: 0.35,
+    stonePattern: 'none',
     relief: { mullion: true, sill: false, cornice: true, parapet: true, balcony: false },
   },
   concrete_punched: {
@@ -271,7 +305,7 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     sillHeight: 0.95,
     wallColor: '#cfcfc9',
     frameColor: '#b8b8b2',
-    glassColor: '#5b6a70',
+    glassColor: '#1a2327',
     emissiveIntensity: 0,
     normalStrength: 0.55,
     windowFrameMetalness: 0.2,
@@ -279,10 +313,11 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     revealDepth: 0.18,
     slabBandHeight: 0.3,
     cornerInset: 0.4,
-    glassRoughness: 0.12,
-    glassMetalness: 0.2,
-    envMapIntensity: 0.7,
+    glassRoughness: 0.1,
+    glassMetalness: 0,
+    envMapIntensity: 1.5,
     aoStrength: 0.6,
+    stonePattern: 'none',
     relief: { mullion: false, sill: true, cornice: true, parapet: false, balcony: false },
   },
   brutalist_banded: {
@@ -293,7 +328,7 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     sillHeight: 0.8,
     wallColor: '#b9b5ab',
     frameColor: '#a4a096',
-    glassColor: '#4d5a5f',
+    glassColor: '#1b2428',
     emissiveIntensity: 0,
     normalStrength: 0.5,
     windowFrameMetalness: 0.15,
@@ -301,10 +336,11 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     revealDepth: 0.12,
     slabBandHeight: 0.55,
     cornerInset: 0.5,
-    glassRoughness: 0.2,
-    glassMetalness: 0.15,
-    envMapIntensity: 0.6,
+    glassRoughness: 0.12,
+    glassMetalness: 0,
+    envMapIntensity: 1.4,
     aoStrength: 0.65,
+    stonePattern: 'none',
     relief: { mullion: false, sill: true, cornice: true, parapet: true, balcony: false },
   },
   brick_apartment: {
@@ -315,7 +351,7 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     sillHeight: 0.9,
     wallColor: '#9a5a44',
     frameColor: '#e7ded2',
-    glassColor: '#6d7f8a',
+    glassColor: '#1d272b',
     emissiveIntensity: 0,
     normalStrength: 0.55,
     windowFrameMetalness: 0.1,
@@ -323,10 +359,11 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     revealDepth: 0.14,
     slabBandHeight: 0.18,
     cornerInset: 0.3,
-    glassRoughness: 0.2,
-    glassMetalness: 0.05,
-    envMapIntensity: 0.5,
+    glassRoughness: 0.1,
+    glassMetalness: 0,
+    envMapIntensity: 1.4,
     aoStrength: 0.5,
+    stonePattern: 'none',
     relief: { mullion: false, sill: true, cornice: false, parapet: false, balcony: false },
   },
   stone_office: {
@@ -337,7 +374,7 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     sillHeight: 0.7,
     wallColor: '#8e8b84',
     frameColor: '#b3aea4',
-    glassColor: '#57636a',
+    glassColor: '#161e23',
     emissiveIntensity: 0,
     normalStrength: 0.45,
     windowFrameMetalness: 0.3,
@@ -345,10 +382,12 @@ export const FACADE_PROFILE_PRESETS: Record<FacadeStyle, FacadePreset> = {
     revealDepth: 0.2,
     slabBandHeight: 0.4,
     cornerInset: 0.45,
-    glassRoughness: 0.1,
-    glassMetalness: 0.3,
-    envMapIntensity: 0.9,
+    glassRoughness: 0.06,
+    glassMetalness: 0.02,
+    envMapIntensity: 1.7,
     aoStrength: 0.55,
+    // 石材写字楼默认使用米白花岗岩大板，与参考图一致
+    stonePattern: 'granite_white',
     relief: { mullion: true, sill: true, cornice: true, parapet: true, balcony: false },
   },
 }
@@ -406,6 +445,8 @@ export function normalizeFacadeProfile(input: Partial<FacadeFaceConfig> | null |
     glassMetalness: round3(clampNumber(input?.glassMetalness, 0, 1, preset.glassMetalness)),
     envMapIntensity: round3(clampNumber(input?.envMapIntensity, 0, 2, preset.envMapIntensity)),
     aoStrength: round3(clampNumber(input?.aoStrength, 0, 1, preset.aoStrength)),
+    stonePattern: normalizeStonePattern(input?.stonePattern, preset.stonePattern),
+    stoneScale: round3(clampNumber(input?.stoneScale, 0.5, 10, DEFAULT_FACADE_STONE_SCALE)),
     relief: {
       mullion: readReliefFlag(reliefRaw?.mullion, preset.relief.mullion),
       sill: readReliefFlag(reliefRaw?.sill, preset.relief.sill),
@@ -440,6 +481,8 @@ export function facadeParamsFromStyle(style: FacadeStyle): FacadeParams {
     glassMetalness: p.glassMetalness,
     envMapIntensity: p.envMapIntensity,
     aoStrength: p.aoStrength,
+    stonePattern: p.stonePattern,
+    stoneScale: DEFAULT_FACADE_STONE_SCALE,
     relief: { ...p.relief },
     parts: makeFacadePartMaterials(),
   }
@@ -470,6 +513,8 @@ export function facadeParamsFromConfig(config: FacadeFaceConfig): FacadeParams {
     glassMetalness: profile.glassMetalness,
     envMapIntensity: profile.envMapIntensity,
     aoStrength: profile.aoStrength,
+    stonePattern: profile.stonePattern,
+    stoneScale: profile.stoneScale,
     relief: { ...profile.relief },
     parts: normalizePartMaterials(config.parts, makeFacadePartMaterials(), FACADE_PART_KEYS),
   }
@@ -487,6 +532,8 @@ export function facadeGroupDefaults(style: FacadeStyle, group: FacadeGroupKey): 
       wallColor: p.wallColor,
       frameColor: p.frameColor,
       glassColor: p.glassColor,
+      stonePattern: p.stonePattern,
+      stoneScale: p.stoneScale,
     }
   }
   if (group === 'glass') {
@@ -542,7 +589,7 @@ export function normalizeFacadeConfig(input: Partial<FacadeFaceConfig> | null | 
     style,
     bayWidth,
     floorHeight,
-    windowRatio: clampNumber(input.windowRatio, 0.2, 0.8, preset.windowRatio),
+    windowRatio: clampNumber(input.windowRatio, 0, 0.8, preset.windowRatio),
     sillHeight,
     wallColor: normalizeColor(input.wallColor, preset.wallColor),
     frameColor: normalizeColor(input.frameColor, preset.frameColor),
@@ -579,6 +626,8 @@ export function createFacadeFaceConfig(
     emissiveIntensity: preset.emissiveIntensity,
     normalStrength: preset.normalStrength,
     windowFrameMetalness: preset.windowFrameMetalness,
+    stonePattern: preset.stonePattern,
+    stoneScale: DEFAULT_FACADE_STONE_SCALE,
   }
   return normalizeFacadeConfig({ ...base, ...(overrides ?? {}) }) ?? base
 }
@@ -613,6 +662,8 @@ export function facadeCacheKey(config: FacadeFaceConfig): string {
     round(profile.glassMetalness),
     round(profile.envMapIntensity),
     round(profile.aoStrength),
+    profile.stonePattern,
+    round(profile.stoneScale),
     `${relief.mullion ? 1 : 0}${relief.sill ? 1 : 0}${relief.cornice ? 1 : 0}${relief.parapet ? 1 : 0}${relief.balcony ? 1 : 0}`,
   ].join('|')
 }

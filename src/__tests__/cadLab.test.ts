@@ -111,6 +111,7 @@ import {
   curtainObjectKey,
   cutCurtainLines,
   isCurtainSpan,
+  isOutlineWall,
   measureLayerSpans,
   mergeCurtainGeometries,
   planCurtainWalls,
@@ -3066,6 +3067,39 @@ describe('玻璃幕墙范围判定与建模', () => {
 
     const buffer = createCurtainBufferGeometry(merged!)
     expect(buffer.groups.map((group) => group.materialIndex)).toEqual([0, 1, 2])
+  })
+
+  it('内部白膜墙单独成组，不占用外墙立面墙皮的材质组', () => {
+    const interior = buildCurtainWallGeometry(
+      [{ a: { x: 0, y: 5000 }, b: { x: 10000, y: 5000 } }],
+      0.001,
+      { height: 3, plain: true, massingKind: 'interior' },
+    )
+    expect(interior).not.toBeNull()
+    expect(interior!.massing).toHaveLength(0)
+    expect(interior!.massingInterior.length).toBeGreaterThan(0)
+    // 内部墙仍然保留中心线，保证可点选 / 可删除
+    expect(interior!.massingCenterlines).toHaveLength(1)
+
+    const buffer = createCurtainBufferGeometry(interior!)
+    expect(buffer.groups.map((group) => group.materialIndex)).toEqual([3])
+  })
+
+  it('只有贴着建筑外轮廓且与轮廓边平行的墙线才算外墙', () => {
+    const ring = [
+      { x: 0, y: 0 },
+      { x: 20, y: 0 },
+      { x: 20, y: 10 },
+      { x: 0, y: 10 },
+    ]
+    // 沿轮廓底边
+    expect(isOutlineWall({ a: { x: 0, y: 0.2 }, b: { x: 20, y: 0.2 } }, ring, 0.6)).toBe(true)
+    // 平行但远离轮廓的内部隔墙
+    expect(isOutlineWall({ a: { x: 0, y: 4 }, b: { x: 20, y: 4 } }, ring, 0.6)).toBe(false)
+    // 贴着轮廓但垂直于轮廓的隔墙端头
+    expect(isOutlineWall({ a: { x: 5, y: -0.2 }, b: { x: 5, y: 0.2 } }, ring, 0.6)).toBe(false)
+    // 没有轮廓时一律按内部墙处理
+    expect(isOutlineWall({ a: { x: 0, y: 0 }, b: { x: 20, y: 0 } }, [], 0.6)).toBe(false)
   })
 
   it('白膜中心线按各自门洞切割，平行墙线不互相误切', () => {

@@ -231,7 +231,7 @@ export function buildProceduralKit(input: ProceduralKitInput): ProceduralKitResu
   }
 
   if (input.roof?.enabled && ring) {
-    const result = buildBuildingRoof(ring, input.roof, { frontFaceIndex })
+    const result = buildBuildingRoof(ring, input.roof, { frontFaceIndex, materialDetail: true })
     if (result) {
       // 屋顶底面贴合顶层墙带顶面
       result.group.position.y = input.wallHeight
@@ -255,14 +255,38 @@ export function buildProceduralKit(input: ProceduralKitInput): ProceduralKitResu
   if (input.facadeStyle) {
     const style = input.facadeStyle
     const perFloor = input.floorRings.map((rings) => floorFacadeFrames(rings, input.wallHeight))
-    const totalUnits = perFloor.reduce((sum, item) => sum + item.frames.length, 0)
+    // 白膜墙路径（未设置门窗类型的图层）只沿中心线拉薄墙，不产生 WallRing，
+    // 墙带里因此没有闭合环；此时外墙仍然是一圈闭合的建筑外轮廓，
+    // 逐层改用该轮廓生成立面单元，避免自动生成的建筑完全没有立面。
+    // 只在「该层没有任何可用单元」时回退，逐层删墙后仍有闭合环的楼层保持原结果。
+    let fallbackFrames: FacadeWallFrame[] | null = null
+    let fallbackFloors = 0
+    for (let floor = 0; floor < perFloor.length; floor++) {
+      if (perFloor[floor].frames.length > 0) continue
+      if (!ring) break
+      if (fallbackFrames === null) {
+        fallbackFrames = facadeFramesFromRing(ring, input.wallHeight).frames
+      }
+      if (fallbackFrames.length === 0) break
+      perFloor[floor] = {
+        frames: fallbackFrames,
+        skippedEdges: 0,
+        openRings: 0,
+      }
+      fallbackFloors++
+    }
+    if (fallbackFloors > 0) {
+      warnings.push(`立面轮廓改用建筑外轮廓：${fallbackFloors} 层墙带没有闭合环（${outline.label}）`)
+    }
+
+    let totalUnits = perFloor.reduce((sum, item) => sum + item.frames.length, 0)
     const skippedEdges = perFloor.reduce((sum, item) => sum + item.skippedEdges, 0)
     const openRings = perFloor.reduce((sum, item) => sum + item.openRings, 0)
 
     if (totalUnits > FACADE_UNIT_BUDGET) {
       warnings.push(`立面未生成：单元 ${totalUnits} 个超过预算 ${FACADE_UNIT_BUDGET} 个`)
     } else if (totalUnits === 0) {
-      warnings.push('立面未生成：没有可用的闭合墙环')
+      warnings.push('立面未生成：没有可用的闭合墙环，也没有可用的建筑外轮廓')
     } else {
       let generatedFloors = 0
       for (let floor = 0; floor < perFloor.length; floor++) {
@@ -277,6 +301,7 @@ export function buildProceduralKit(input: ProceduralKitInput): ProceduralKitResu
         const relief = buildFacadeReliefFromFrames(frames, faceConfigs, {
           baseHeight: facadeBaseHeight(floor, input.podium),
           openings: floor === 0 ? openings : [],
+          detail: true,
         })
         if (!relief) {
           warnings.push(`第 ${floor + 1} 层立面未生成：三角面预算或配置不满足生成条件`)
@@ -295,7 +320,8 @@ export function buildProceduralKit(input: ProceduralKitInput): ProceduralKitResu
     if (skippedEdges > 0) {
       warnings.push(`立面跳过 ${skippedEdges} 条零宽度墙带边`)
     }
-    if (openRings > 0) {
+    // 已改用建筑外轮廓的楼层不再提示「开放墙带链」：那正是触发回退的原因
+    if (openRings > 0 && fallbackFloors === 0) {
       warnings.push(`立面跳过 ${openRings} 条开放墙带链（未闭合，无法构成立面单元）`)
     }
   }

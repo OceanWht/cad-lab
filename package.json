@@ -8,7 +8,9 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "vue-tsc -p tsconfig.json --noEmit",
-    "build": "vue-tsc -p tsconfig.json --noEmit && vite build",
+    "verify:materials": "node scripts/sync-material-kit.mjs --check",
+    "sync:materials": "node scripts/sync-material-kit.mjs --update",
+    "build": "npm run verify:materials && vue-tsc -p tsconfig.json --noEmit && vite build",
     "build:only": "vite build",
     "preview": "vite preview",
     "test": "vitest run",

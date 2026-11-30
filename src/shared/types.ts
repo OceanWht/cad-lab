@@ -17,6 +17,21 @@ export type FacadeStyle =
   | 'brick_apartment'
   | 'stone_office'
 
+/**
+ * 立面墙面石材样式
+ * - `none`：纯色墙板；
+ * - `granite_white`：米白细颗粒花岗岩；
+ * - `granite_gray`：芝麻灰花岗岩；
+ * - `slate_ledger`：深炭灰劈裂板岩文化石；
+ * - `crazy_paving`：米色乱形碎拼。
+ */
+export type FacadeStonePattern =
+  | 'none'
+  | 'granite_white'
+  | 'granite_gray'
+  | 'slate_ledger'
+  | 'crazy_paving'
+
 /** 几何附件开关（立面档案的一部分，由几何生成器消费） */
 export interface FacadeReliefFlags {
   /** 竖梃（窗间竖向构件） */
@@ -78,6 +93,8 @@ export type RoofPartKey =
   | 'skylightFrame'
   | 'equipment'
   | 'solar'
+  | 'silverMetal'
+  | 'paintedWhite'
   | 'zonePad'
   | 'infrastructure'
 
@@ -263,6 +280,10 @@ export interface FacadeFaceConfig {
   envMapIntensity?: number
   /** AO 强度 0~1 */
   aoStrength?: number
+  /** 墙面石材样式（缺省按风格预设补齐） */
+  stonePattern?: FacadeStonePattern
+  /** 板岩石块尺寸倍数（0.5~10，1 为预设默认；仅对板岩生效） */
+  stoneScale?: number
   /** 几何附件开关 */
   relief?: Partial<FacadeReliefFlags>
   /** 立面装饰各构件的独立材质（缺省按默认白色 + trimsheet 贴图） */

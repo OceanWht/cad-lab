@@ -14,7 +14,7 @@ import {
   normalizeBuildingParams,
   type NormalizedBuildingParams,
 } from './core/buildingModel'
-import { appendOutlineHole, buildSlabGeometry, clearOutlineHoles, validateOutline, type OutlinePoint, type SlabOutline } from './core/slabOutline'
+import { appendOutlineHole, buildSlabGeometry, clearOutlineHoles, flattenOutline, validateOutline, type OutlinePoint, type SlabOutline } from './core/slabOutline'
 import {
   DEFAULT_WALL_MATERIAL,
   normalizeWallMaterial,
@@ -44,6 +44,7 @@ import {
   curtainObjectKey,
   cutCurtainLines,
   curtainVertexCount,
+  isOutlineWall,
   mergeCurtainGeometries,
   planCurtainWalls,
   type CurtainLine,
@@ -80,6 +81,7 @@ import {
   massingDoorCuts,
   massingDoorLintels,
   recognizeMassingDoors,
+  type MassingHostLine,
 } from './core/massingDoors'
 import {
   buildBuildingPackageGeoJson,
@@ -101,7 +103,11 @@ import {
   type ProceduralKitAppearance,
   type ProceduralKitResult,
 } from '../adapter/proceduralKit'
-import { createFacadeWallTexture, disposeFacadeWallTexture } from '../adapter/facadeSkin'
+import {
+  createFacadeWallSkin,
+  disposeFacadeWallSkin,
+  type FacadeWallSkin,
+} from '../adapter/facadeSkin'
 import { createFacadeFaceConfig } from '../lib/facade/facadeTypes'
 import { defaultPodiumConfig } from '../lib/podium/podiumTypes'
 import { defaultRoofConfig } from '../lib/roof/roofTypes'
@@ -113,13 +119,19 @@ import type {
   RoofType,
 } from '../shared/types'
 import type { WallRing } from './core/wallTopology'
-import type { Group, Texture } from 'three'
+import type { Group } from 'three'
 
 /**
  * 图层在生成时的角色：门 / 窗 / 幕墙 / 显式实体墙。
  * 未设置（下拉为「忽略」）与「墙体」的图层都按白膜墙生成（沿窗线拉薄墙，不带幕墙材质）。
  */
 type LayerOpeningKind = OpeningKind | 'curtain' | 'wall'
+
+/**
+ * 白膜墙外墙判定容差（米）：中心线中点离楼板轮廓不超过该值即视为外墙。
+ * 施工图外墙轴线通常在轮廓内半个墙厚，留 0.6m 吸收这层偏差。
+ */
+const MASSING_EXTERIOR_TOLERANCE = 0.6
 
 const planElement = ref<HTMLElement | null>(null)
 const floorElement = ref<HTMLElement | null>(null)
@@ -242,8 +254,8 @@ const proceduralNotices = ref<string[]>([])
 let proceduralDecor: Array<Group | null> = []
 /** 当前构件外观配置：导出建筑包时一并写入，供 webmap 编辑器重建同名构件 */
 let proceduralAppearance: ProceduralKitAppearance | null = null
-/** 当前墙面立面贴图：所有楼层共享一份，切换风格时重建 */
-let facadeSkinTexture: Texture | null = null
+/** 当前墙面立面墙皮：所有楼层共享一套贴图，切换风格时重建 */
+let facadeWallSkin: FacadeWallSkin | null = null
 
 /** 底座类型选项 */
 const PODIUM_TYPES: Array<{ value: PodiumType; label: string }> = [
@@ -273,16 +285,13 @@ const GATE_STYLES: Array<{ value: EntranceGateStyle; label: string }> = [
   { value: 'factory', label: '工厂' },
 ]
 
-/** 立面风格选项 */
+/** 立面风格选项：与 webmap 编辑器保持一致 */
 const FACADE_STYLES: Array<{ value: FacadeStyle; label: string }> = [
   { value: 'office', label: '办公' },
   { value: 'residential', label: '住宅' },
   { value: 'hospital', label: '医院' },
   { value: 'factory', label: '厂房' },
   { value: 'curtain_wall', label: '幕墙' },
-  { value: 'concrete_punched', label: '清水混凝土' },
-  { value: 'brutalist_banded', label: '粗野横带' },
-  { value: 'brick_apartment', label: '砖砌住宅' },
   { value: 'stone_office', label: '石材办公' },
 ]
 
@@ -774,22 +783,63 @@ function rebuild(params: BuildParams, keepView = false): void {
     const keptMassing = massingLines.filter((entry) => !removed.has(entry.key))
     if (keptMassing.length === 0) return null
     const cuts = massingDoorCuts(massingDoors.doors, removed)
-    const body = buildCurtainWallGeometry(
-      cutCurtainLines(
-        keptMassing.map((entry) => entry.line),
-        keptMassing.map((entry) => cuts.get(entry.key) ?? []),
-      ),
-      unitScale,
-      { height: params.building.wallHeight, plain: true },
-    )
-    const lintelParts = massingDoorLintels(massingDoors.doors, removed).map((group) =>
-      buildCurtainWallGeometry(group.lines, unitScale, {
-        height: group.height,
-        base: group.base,
-        plain: true,
-      }),
-    )
-    const merged = mergeCurtainGeometries([body, ...lintelParts])
+    // 外墙 / 内部墙判定：贴着已提交楼板轮廓的中心线才是外墙，内部隔墙保持白模。
+    // 没有轮廓时无法判定，全部按内部墙处理，避免给内墙铺立面墙皮。
+    const outlineRing =
+      slabOutline.value && slabOutline.value.segments.length > 0
+        ? flattenOutline(slabOutline.value).points
+        : null
+    const isExteriorLine = (line: CurtainLine): boolean => {
+      if (!outlineRing) return false
+      return isOutlineWall(
+        {
+          a: { x: line.a.x * unitScale, y: line.a.y * unitScale },
+          b: { x: line.b.x * unitScale, y: line.b.y * unitScale },
+        },
+        outlineRing,
+        MASSING_EXTERIOR_TOLERANCE,
+      )
+    }
+    const isExteriorEntry = (entry: MassingHostLine): boolean => isExteriorLine(entry.line)
+    const exterior: MassingHostLine[] = []
+    const interior: MassingHostLine[] = []
+    for (const entry of keptMassing) {
+      ;(isExteriorEntry(entry) ? exterior : interior).push(entry)
+    }
+    const buildPlain = (
+      entries: readonly MassingHostLine[],
+      kind: 'exterior' | 'interior',
+    ): CurtainWallGeometry | null =>
+      entries.length === 0
+        ? null
+        : buildCurtainWallGeometry(
+            cutCurtainLines(
+              entries.map((entry) => entry.line),
+              entries.map((entry) => cuts.get(entry.key) ?? []),
+            ),
+            unitScale,
+            { height: params.building.wallHeight, plain: true, massingKind: kind },
+          )
+    // 过梁跟随宿主墙归属：外墙过梁同样铺立面墙皮，内部墙过梁保持白模
+    const lintelParts: CurtainWallGeometry[] = []
+    for (const group of massingDoorLintels(massingDoors.doors, removed)) {
+      for (const kind of ['exterior', 'interior'] as const) {
+        const lines = group.lines.filter((line) => isExteriorLine(line) === (kind === 'exterior'))
+        if (lines.length === 0) continue
+        const part = buildCurtainWallGeometry(lines, unitScale, {
+          height: group.height,
+          base: group.base,
+          plain: true,
+          massingKind: kind,
+        })
+        if (part) lintelParts.push(part)
+      }
+    }
+    const merged = mergeCurtainGeometries([
+      buildPlain(exterior, 'exterior'),
+      buildPlain(interior, 'interior'),
+      ...lintelParts,
+    ])
     if (merged === null) return null
     merged.massingCenterlines = keptMassing.map((entry) => ({
       a: { x: entry.line.a.x * unitScale, y: entry.line.a.y * unitScale },
@@ -994,9 +1044,9 @@ function clearProceduralKit(): void {
   proceduralDecor = []
   proceduralAppearance = null
   // 墙面回到默认石膏材质后再释放贴图，避免材质仍引用已释放的贴图
-  floorView?.setWallFacadeTexture(null)
-  disposeFacadeWallTexture(facadeSkinTexture)
-  facadeSkinTexture = null
+  floorView?.setWallFacadeSkin(null)
+  disposeFacadeWallSkin(facadeWallSkin)
+  facadeWallSkin = null
   proceduralNotices.value = []
 }
 
@@ -1007,7 +1057,7 @@ function clearProceduralKit(): void {
  * 并在面板里显示具体原因，不做任何兜底几何。
  *
  * 立面分两步：附件（竖梃 / 窗台等）由 `buildProceduralKit` 生成，
- * 墙面贴图由 `setWallFacadeTexture` 铺到墙带外表面；只做附件时风格切换几乎不可见。
+ * 墙面材质由 `setWallFacadeSkin` 铺到墙带外表面，与 webmap 编辑器同源。
  */
 function applyProceduralKit(
   ringsByFloor: ReadonlyArray<readonly WallRing[]>,
@@ -1035,14 +1085,16 @@ function applyProceduralKit(
   proceduralNotices.value = result.warnings
   view.setProceduralDecor(result.floorDecor)
 
-  // 墙面换装：带序不影响 tile 平铺，统一用面序号 0 生成一份全楼共享的贴图
+  // 墙面换装：与 webmap 编辑器同一套立面材质，统一用面序号 0 生成一份全楼共享的墙皮
   if (facadeEnabled.value) {
     const skinConfig = createFacadeFaceConfig(facadeStyle.value, 0, [0, 0], {
       floorHeight: building.wallHeight,
     })
-    facadeSkinTexture = createFacadeWallTexture(skinConfig)
-    view.setWallFacadeTexture(facadeSkinTexture)
-    if (!facadeSkinTexture) proceduralNotices.value = [...proceduralNotices.value, '墙面立面贴图未生成：立面配置不合法']
+    facadeWallSkin = createFacadeWallSkin(skinConfig)
+    view.setWallFacadeSkin(facadeWallSkin)
+    if (!facadeWallSkin) proceduralNotices.value = [...proceduralNotices.value, '墙面立面墙皮未生成：立面配置不合法']
+  } else {
+    view.setWallFacadeSkin(null)
   }
   console.info('[cad-lab] 程序化构件', {
     facade: facadeEnabled.value ? facadeStyle.value : null,
