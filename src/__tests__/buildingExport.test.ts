@@ -405,7 +405,7 @@ describe('建筑包 GeoJSON 导出', () => {
     expect(result.stats.massingWallCount).toBe(4)
   })
 
-  it('没有墙体时拒绝导出并给出中文错误', () => {
+  it('整栋没有任何几何时拒绝导出并给出中文错误', () => {
     const empty = buildWallGeometry([], { height: 2.8, miterLimit: 4 }, 1)
     expect(() =>
       buildBuildingPackageGeoJson({
@@ -416,6 +416,27 @@ describe('建筑包 GeoJSON 导出', () => {
         params: { ...PARAMS, floorCount: 1 },
         material: MATERIAL,
       }),
-    ).toThrow('没有可导出的墙体几何')
+    ).toThrow('模型为空')
+  })
+
+  it('整栋只有玻璃幕墙时也能导出，幕墙中心线成为要素', () => {
+    const empty = buildWallGeometry([], { height: 2.8, miterLimit: 4 }, 1)
+    const curtain = buildCurtainWallGeometry(
+      [
+        { a: { x: 0, y: 0 }, b: { x: 6000, y: 0 } },
+        { a: { x: 6000, y: 0 }, b: { x: 6000, y: 4000 } },
+      ],
+      0.001,
+      { height: 2.8 },
+    )
+    const result = buildBuildingPackageGeoJson({
+      buildingId: 'B6',
+      name: '纯幕墙楼',
+      floors: [{ levelId: 'f0', walls: empty, curtain }],
+      slabOutline: null,
+      params: { ...PARAMS, floorCount: 1 },
+      material: MATERIAL,
+    })
+    expect(result.stats.curtainCount).toBeGreaterThan(0)
   })
 })

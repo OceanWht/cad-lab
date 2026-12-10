@@ -57,6 +57,37 @@ export interface CadEntity {
   primitives: CadPrimitive[]
 }
 
+/**
+ * 文字证据实体。
+ *
+ * 与几何实体分开存放，仅用于后续文字证据关联，不参与 bounds / focusBounds 计算，
+ * 避免标题栏、图签等离群文字撑坏初始视图。
+ */
+export interface CadTextEntity {
+  /** 文字唯一标识（与几何实体 id 命名空间区分，统一以 T: 开头） */
+  id: string
+  /** 来源实体类型 */
+  type: 'TEXT' | 'MTEXT' | 'DIMENSION' | 'ATTRIB'
+  /** 所属图层名称（块内 0 层文字已继承插入图层） */
+  layer: string
+  /** 文本内容；MTEXT 已剥离格式码，DIMENSION 为显式文本 */
+  text: string
+  /** 文字位置（图纸单位，已过 INSERT 矩阵；MTEXT 为包围盒中心） */
+  position: CadPoint
+  /** 字高（图纸单位，已含块缩放） */
+  height: number
+  /** 旋转角（弧度，已含块旋转） */
+  rotation: number
+  /** 最近的 INSERT 块名（顶层文字为 undefined） */
+  blockName?: string
+  /** 块实例编号，与几何实体的 blockInstance 同源，可用于门窗绑定 */
+  blockInstance?: number
+  /** ATTRIB 的标签名（如 编号 / 规格），是门窗绑定的强证据 */
+  tag?: string
+  /** DIMENSION 实测距离（图纸单位），已含块缩放 */
+  measurement?: number
+}
+
 /** 图层信息（可见性由 UI 单独维护，不写回解析结果） */
 export interface CadLayerInfo {
   name: string
@@ -86,8 +117,10 @@ export interface CadDrawingStats {
   renderableCount: number
   /** INSERT 展开出的子实体数 */
   expandedCount: number
-  /** 未支持的实体数量（DIMENSION / TEXT 等） */
+  /** 未支持的实体数量（TEXT 等已采集的文字不计入） */
   skippedCount: number
+  /** 采集到的文字证据数量（TEXT / MTEXT / DIMENSION / ATTRIB） */
+  textCount: number
   /** 解析 + 转换耗时（毫秒） */
   parseMs: number
 }
@@ -106,6 +139,8 @@ export interface CadDrawing {
   focusBounds: CadBounds
   layers: CadLayerInfo[]
   entities: CadEntity[]
+  /** 文字证据，单独存放，不参与包围盒 */
+  texts: CadTextEntity[]
   stats: CadDrawingStats
   /** 输入归一化 / 解析限制说明，直接展示给用户 */
   notes: string[]
@@ -120,8 +155,3 @@ export interface CadParseRequest {
   /** libredwg.wasm 所在目录（以 / 结尾） */
   wasmDir: string
 }
-
-/** Worker 回传的解析结果 */
-export type CadParseResponse =
-  | { id: number; ok: true; drawing: CadDrawing }
-  | { id: number; ok: false; error: string }

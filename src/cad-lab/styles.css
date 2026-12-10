@@ -410,6 +410,40 @@ body {
   border-radius: 10px;
 }
 
+/* 平面实例列表：按标题栏识别出的多份平面 */
+.cl-instance-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.cl-instance-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--cl-border);
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.cl-instance-row.is-active {
+  border-color: var(--cl-primary);
+  background: rgba(59, 130, 246, 0.06);
+}
+
+.cl-instance-name {
+  font-weight: 600;
+}
+
+.cl-link:disabled {
+  color: var(--cl-muted);
+  cursor: default;
+  text-decoration: none;
+}
+
 .cl-layer-row {
   padding: 6px 8px;
   border-bottom: 1px solid #f0f2f8;

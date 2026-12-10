@@ -191,7 +191,17 @@ export function buildBuildingExportScene(
       curtainMassingInteriorVertices += floor.curtain.massingInterior.length
     }
   }
-  if (wallVertices === 0) throw new Error('没有可导出的墙体几何，请先生成楼层模型')
+  // 仅在整栋模型为空时拦截：墙体 / 楼板 / 幕墙（含白膜墙）任一有几何都可导出。
+  // 全部是白膜墙（图层未设门窗类型）时 wallVertices 为 0，不能按墙体单独判定
+  const totalVertices =
+    wallVertices +
+    slabVertices +
+    curtainFrameVertices +
+    curtainGlassVertices +
+    curtainMassingVertices +
+    curtainMassingInteriorVertices
+  if (totalVertices === 0)
+    throw new Error('模型为空：没有可导出的墙体、幕墙或楼板几何，请先生成楼层模型')
 
   const bakedWalls = new Float32Array(wallVertices)
   const bakedSlabs = slabVertices > 0 ? new Float32Array(slabVertices) : null
@@ -419,31 +429,27 @@ function assemble(
   const originY = (bounds.minY + bounds.maxY) / 2
 
   const textures = options.textures ?? null
-  const geometry = buildMergedGeometry(
-    wallsRaw,
-    originX,
-    originY,
-    'wall-geometry',
-    textures !== null,
-  )
-  const material = new THREE.MeshStandardMaterial({
-    color: options.material?.color ?? DEFAULT_WALL_MATERIAL.color,
-    roughness: options.material?.roughness ?? DEFAULT_WALL_MATERIAL.roughness,
-    metalness: options.material?.metalness ?? DEFAULT_WALL_MATERIAL.metalness,
-    side: THREE.FrontSide,
-  })
-  if (textures) {
-    material.map = textures.map
-    material.roughnessMap = textures.roughnessMap ?? null
-    material.normalMap = textures.normalMap ?? null
-    if (textures.normalMap) material.normalScale.setScalar(textures.normalScale ?? 1)
-  }
-  const mesh = new THREE.Mesh(geometry, material)
-  mesh.name = 'walls'
-
   const scene = new THREE.Scene()
   scene.name = 'cad-floor'
-  scene.add(mesh)
+  // 纯白膜 / 纯幕墙模型没有实体墙顶点：跳过墙体网格，不在导出结果里留空节点
+  if (wallsRaw.length > 0) {
+    const geometry = buildMergedGeometry(wallsRaw, originX, originY, 'wall-geometry', textures !== null)
+    const material = new THREE.MeshStandardMaterial({
+      color: options.material?.color ?? DEFAULT_WALL_MATERIAL.color,
+      roughness: options.material?.roughness ?? DEFAULT_WALL_MATERIAL.roughness,
+      metalness: options.material?.metalness ?? DEFAULT_WALL_MATERIAL.metalness,
+      side: THREE.FrontSide,
+    })
+    if (textures) {
+      material.map = textures.map
+      material.roughnessMap = textures.roughnessMap ?? null
+      material.normalMap = textures.normalMap ?? null
+      if (textures.normalMap) material.normalScale.setScalar(textures.normalScale ?? 1)
+    }
+    const mesh = new THREE.Mesh(geometry, material)
+    mesh.name = 'walls'
+    scene.add(mesh)
+  }
 
   if (slabsRaw) {
     const slabGeometry = buildMergedGeometry(slabsRaw, originX, originY, 'slab-geometry')

@@ -8,6 +8,7 @@
 
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import type { CadDrawing } from './core/types'
+import { detectPlanInstances, extractPlanInstance, type PlanInstance } from './core/planInstances'
 import { disposeCadParser, parseCadFile, resolveWasmDir } from './core/parseClient'
 import {
   floorGap,
@@ -138,6 +139,12 @@ const floorElement = ref<HTMLElement | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 
 const drawing = ref<CadDrawing | null>(null)
+/** 原始解析结果，用于「恢复全部平面实例」 */
+const originalDrawing = ref<CadDrawing | null>(null)
+/** 按标题栏识别的平面实例；少于 2 个时不展示选择区 */
+const planInstances = ref<PlanInstance[]>([])
+/** 当前只保留的平面实例序号；null 表示保留全部 */
+const selectedInstance = ref<number | null>(null)
 const parsing = ref(false)
 const errorMessage = ref('')
 const activeTab = ref<'plan' | 'floor'>('plan')
@@ -417,6 +424,44 @@ function resetLayerState(parsed: CadDrawing): void {
   openingSummary.value = null
 }
 
+/** 把一份图纸应用到视图，并重置所有依赖图纸的编辑状态 */
+function applyParsedDrawing(parsed: CadDrawing): void {
+  drawing.value = parsed
+  resetLayerState(parsed)
+  wallSummary.value = null
+  lastBuildingGeometry.value = null
+  lastBuildingParams.value = null
+  // 新图纸尚未生成模型，楼层数回到锁定状态下的固定值 1
+  floorCount.value = 1
+  activeTab.value = 'plan'
+  // 换图纸时清空删除范围、选择集与撤销栈，避免旧键误伤新几何
+  removal.value = { global: new Set(), floors: [] }
+  selection.value = new Set()
+  undoStack.value = []
+  lastPieces.value = []
+  lastObjectKeys.value = []
+  editMode.value = false
+  editFloor.value = null
+  cameraMode.value = 'orbit'
+  // 换图纸后旧轮廓、手动闭合连接线与绘制态一并清空，避免把上一张图的几何带进新模型
+  slabOutline.value = null
+  wallClosures.value = []
+  outlineDrawing.value = false
+  outlinePurpose.value = 'slab'
+  outlineSegments.value = 0
+  planView?.setOutlineGuides(null)
+  planView?.setCommittedOutline(null)
+  planView?.setDrawing(parsed)
+  for (const layer of parsed.layers) {
+    planView?.setLayerVisible(layer.name, layerVisible[layer.name])
+  }
+  floorView?.setEditMode(false)
+  floorView?.setCameraMode('orbit')
+  floorView?.clearBuilding()
+  clearProceduralKit()
+  expandedFloor.value = null
+}
+
 async function loadFile(file: File): Promise<void> {
   const lower = file.name.toLowerCase()
   if (!lower.endsWith('.dxf') && !lower.endsWith('.dwg')) {
@@ -427,45 +472,30 @@ async function loadFile(file: File): Promise<void> {
   parsing.value = true
   try {
     const parsed = await parseCadFile(file, resolveWasmDir())
-    drawing.value = parsed
-    resetLayerState(parsed)
-    wallSummary.value = null
-    lastBuildingGeometry.value = null
-    lastBuildingParams.value = null
-    // 新图纸尚未生成模型，楼层数回到锁定状态下的固定值 1
-    floorCount.value = 1
-    activeTab.value = 'plan'
-    // 换图纸时清空删除范围、选择集与撤销栈，避免旧键误伤新几何
-    removal.value = { global: new Set(), floors: [] }
-    selection.value = new Set()
-    undoStack.value = []
-    lastPieces.value = []
-    lastObjectKeys.value = []
-    editMode.value = false
-    editFloor.value = null
-    cameraMode.value = 'orbit'
-    // 换图纸后旧轮廓、手动闭合连接线与绘制态一并清空，避免把上一张图的几何带进新模型
-    slabOutline.value = null
-    wallClosures.value = []
-    outlineDrawing.value = false
-    outlinePurpose.value = 'slab'
-    outlineSegments.value = 0
-    planView?.setOutlineGuides(null)
-    planView?.setCommittedOutline(null)
-    planView?.setDrawing(parsed)
-    for (const layer of parsed.layers) {
-      planView?.setLayerVisible(layer.name, layerVisible[layer.name])
-    }
-    floorView?.setEditMode(false)
-    floorView?.setCameraMode('orbit')
-    floorView?.clearBuilding()
-    clearProceduralKit()
-    expandedFloor.value = null
+    originalDrawing.value = parsed
+    planInstances.value = detectPlanInstances(parsed)
+    selectedInstance.value = null
+    applyParsedDrawing(parsed)
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : String(error)
   } finally {
     parsing.value = false
   }
+}
+
+/** 只保留一个平面实例（按标题栏位置筛选） */
+function selectPlanInstance(instance: PlanInstance): void {
+  if (!originalDrawing.value) return
+  const subset = extractPlanInstance(originalDrawing.value, instance)
+  selectedInstance.value = instance.index
+  applyParsedDrawing(subset)
+}
+
+/** 恢复图纸的全部平面实例 */
+function restoreAllPlanInstances(): void {
+  if (!originalDrawing.value) return
+  selectedInstance.value = null
+  applyParsedDrawing(originalDrawing.value)
 }
 
 function handleFileInput(event: Event): void {
@@ -1677,12 +1707,12 @@ function downloadGlb(buffer: ArrayBuffer, sourceName: string): void {
   URL.revokeObjectURL(url)
 }
 
-/** 导出当前墙体为 .glb；未生成墙体时明确提示 */
+/** 导出当前墙体为 .glb；仅模型为空时拦截，其余状态随时可导出 */
 async function exportFloor(): Promise<void> {
   const current = drawing.value
   const summary = wallSummary.value
   if (!current) return
-  if (!floorView || !summary) {
+  if (!summary) {
     errorMessage.value = '尚未生成楼层模型，无法导出。'
     return
   }
@@ -1695,7 +1725,8 @@ async function exportFloor(): Promise<void> {
   }
   exporting.value = true
   try {
-    const buffer = await floorView.exportGlb({
+    // 平面页也可导出：三维视图实例按需创建（容器 v-show 常驻 DOM，不销毁）
+    const buffer = await ensureFloorView().exportGlb({
       unitScale: current.unitScale,
       wallHeight: summary.params.wallHeight,
       thicknessByLayer: summary.thicknessByLayer,
@@ -1860,6 +1891,46 @@ onBeforeUnmount(() => {
             </ul>
           </section>
 
+          <section v-if="planInstances.length > 1" class="cl-section">
+            <div class="cl-section-title">
+              <h2>平面实例</h2>
+              <span class="cl-muted">{{ planInstances.length }} 个</span>
+            </div>
+            <p class="cl-muted cl-small">
+              按标题栏位置识别到多份平面。可只保留其中一份，再勾选墙体图层生成模型。
+            </p>
+            <div class="cl-instance-list">
+              <div
+                v-for="instance in planInstances"
+                :key="instance.index"
+                class="cl-instance-row"
+                :class="{ 'is-active': selectedInstance === instance.index }"
+              >
+                <span class="cl-instance-name">实例 {{ instance.index + 1 }}</span>
+                <span class="cl-muted cl-small">
+                  {{ Math.round((instance.bounds.maxX - instance.bounds.minX) * drawing.unitScale) }} ×
+                  {{ Math.round((instance.bounds.maxY - instance.bounds.minY) * drawing.unitScale) }} m
+                </span>
+                <button
+                  class="cl-link"
+                  type="button"
+                  :disabled="selectedInstance === instance.index"
+                  @click="selectPlanInstance(instance)"
+                >
+                  {{ selectedInstance === instance.index ? '已保留' : '保留' }}
+                </button>
+              </div>
+            </div>
+            <button
+              v-if="selectedInstance !== null"
+              class="cl-link"
+              type="button"
+              @click="restoreAllPlanInstances"
+            >
+              恢复全部实例
+            </button>
+          </section>
+
           <section class="cl-section cl-layer-section">
             <div class="cl-section-title">
               <h2>图层</h2>
@@ -1934,21 +2005,20 @@ onBeforeUnmount(() => {
             <span v-else-if="parsing" class="cl-muted cl-small">正在解析图纸…</span>
             <button v-if="drawing && activeTab === 'plan'" class="cl-button cl-button-ghost" type="button" @click="fitPlan">适配视图</button>
             <button
-              v-if="drawing && activeTab === 'floor'"
+              v-if="drawing"
               class="cl-button cl-button-ghost"
               type="button"
-              :disabled="!wallSummary || wallSummary.segments === 0 || exporting"
-              :title="wallSummary ? '把当前墙体导出为 .glb' : '请先生成楼层模型'"
+              :disabled="exporting"
+              title="把当前墙体导出为 .glb"
               @click="exportFloor"
             >
               {{ exporting ? '导出中…' : '导出 glTF' }}
             </button>
             <button
-              v-if="drawing && activeTab === 'floor'"
+              v-if="drawing"
               class="cl-button cl-button-ghost"
               type="button"
-              :disabled="!wallSummary || wallSummary.segments === 0"
-              :title="wallSummary ? '导出建筑包 GeoJSON，可在编辑器 View3D 室外场景导入' : '请先生成楼层模型'"
+              title="导出建筑包 GeoJSON，可在编辑器 View3D 室外场景导入"
               @click="exportBuildingPackage"
             >
               导出建筑包 GeoJSON

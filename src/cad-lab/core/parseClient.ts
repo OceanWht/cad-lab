@@ -3,7 +3,8 @@
  * 只负责消息往返与错误转换，不包含任何 CAD 业务逻辑。
  */
 
-import type { CadDrawing, CadParseRequest, CadParseResponse } from './types'
+import { decodeDrawing, type CadParseWireResponse } from './drawingWire'
+import type { CadDrawing, CadParseRequest } from './types'
 
 interface PendingRequest {
   resolve: (drawing: CadDrawing) => void
@@ -22,12 +23,12 @@ function rejectAll(message: string): void {
 function getWorker(): Worker {
   if (worker) return worker
   const created = new Worker(new URL('./parse.worker.ts', import.meta.url), { type: 'module' })
-  created.onmessage = (event: MessageEvent<CadParseResponse>) => {
+  created.onmessage = (event: MessageEvent<CadParseWireResponse>) => {
     const message = event.data
     const request = pending.get(message.id)
     if (!request) return
     pending.delete(message.id)
-    if (message.ok) request.resolve(message.drawing)
+    if (message.ok) request.resolve(decodeDrawing(message.drawing))
     else request.reject(new Error(message.error))
   }
   created.onerror = (event: ErrorEvent) => {

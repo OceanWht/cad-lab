@@ -8,6 +8,8 @@ import type {
 } from '@mlightcad/libredwg-web'
 import { aciToRgb, CAD_WHITE } from '@/cad-lab/core/aciColors'
 import { buildDrawing } from '@/cad-lab/core/buildDrawing'
+import { detectPlanInstances, extractPlanInstance } from '@/cad-lab/core/planInstances'
+import { decodeDrawing, encodeDrawing } from '@/cad-lab/core/drawingWire'
 import {
   applyMatrix,
   buildInsertMatrix,
@@ -94,7 +96,7 @@ import {
   mergeCollinearChains,
   weldVertices,
 } from '@/cad-lab/core/wallTopology'
-import type { CadDrawing, CadEntity, CadPoint } from '@/cad-lab/core/types'
+import type { CadDrawing, CadEntity, CadPoint, CadTextEntity } from '@/cad-lab/core/types'
 import {
   mergeDoorWindowOpenings,
   parseModularSize,
@@ -135,7 +137,15 @@ function makeDrawing(entities: CadEntity[], unitScale = 0.001): CadDrawing {
     focusBounds: { minX: 0, minY: 0, maxX: 1000, maxY: 1000 },
     layers: [],
     entities,
-    stats: { topLevelCount: entities.length, renderableCount: entities.length, expandedCount: 0, skippedCount: 0, parseMs: 0 },
+    texts: [],
+    stats: {
+      topLevelCount: entities.length,
+      renderableCount: entities.length,
+      expandedCount: 0,
+      skippedCount: 0,
+      textCount: 0,
+      parseMs: 0,
+    },
     notes: [],
   }
 }
@@ -188,6 +198,25 @@ describe('geometry 曲线离散', () => {
     points.push({ x: 9000, y: 9000 })
     const bounds = robustBoundsOfPoints(points)
     expect(bounds?.maxX).toBeLessThan(9000)
+  })
+
+  it('robustBounds 会剔除两端成簇的离群图块', () => {
+    const points: Array<{ x: number; y: number }> = []
+    // 主体：x≈4.3e6、y≈5e5 的稠密方格
+    for (let i = 0; i < 100; i += 1) {
+      for (let j = 0; j < 100; j += 1) points.push({ x: 4_300_000 + i, y: 500_000 + j })
+    }
+    // 左侧少量离群图块
+    for (let i = 0; i < 20; i += 1) points.push({ x: -4_900_000 + i, y: 480_000 + i })
+    // 右上极远处少量离群图块
+    for (let i = 0; i < 5; i += 1) points.push({ x: 12_000_000 + i, y: 8_000_000 + i })
+
+    const bounds = robustBoundsOfPoints(points)
+    expect(bounds).not.toBeNull()
+    expect(bounds?.minX).toBeGreaterThan(4_000_000)
+    expect(bounds?.maxX).toBeLessThan(5_000_000)
+    expect((bounds?.maxX ?? 0) - (bounds?.minX ?? 0)).toBeLessThan(500)
+    expect((bounds?.maxY ?? 0) - (bounds?.minY ?? 0)).toBeLessThan(500)
   })
 })
 
@@ -999,6 +1028,223 @@ describe('DwgDatabase 转换', () => {
     expect(hatch.kind).toBe('fill')
     expect(drawing.entities[1].primitives).toHaveLength(2)
   })
+
+  it('文字证据：TEXT 按 halign 取锚点，MTEXT 剥离格式码，且不进入几何', () => {
+    const database = {
+      header: { INSUNITS: 4 },
+      tables: {
+        LAYER: { entries: [{ name: '0', colorIndex: 7, off: false, frozen: false }] },
+        BLOCK_RECORD: { entries: [] },
+      },
+      entities: [
+        {
+          type: 'LINE',
+          handle: 'L1',
+          layer: '0',
+          startPoint: { x: 0, y: 0, z: 0 },
+          endPoint: { x: 100, y: 0, z: 0 },
+        },
+        {
+          type: 'TEXT',
+          handle: 'T1',
+          layer: 'ANNO',
+          halign: 0,
+          valign: 0,
+          startPoint: { x: 10, y: 20 },
+          endPoint: { x: 999, y: 999 },
+          text: 'M0921',
+          textHeight: 200,
+          rotation: 0,
+        },
+        {
+          type: 'TEXT',
+          handle: 'T2',
+          layer: 'ANNO',
+          halign: 1,
+          valign: 0,
+          startPoint: { x: 1, y: 1 },
+          endPoint: { x: 500, y: 600 },
+          text: 'C1515',
+          textHeight: 200,
+          rotation: 0,
+        },
+        {
+          type: 'MTEXT',
+          handle: 'M1',
+          layer: 'ANNO',
+          insertionPoint: { x: 1000, y: 1000, z: 0 },
+          attachmentPoint: 5,
+          textHeight: 200,
+          rectWidth: 400,
+          rectHeight: 400,
+          extentsWidth: 0,
+          extentsHeight: 0,
+          rotation: 0,
+          text: '{\\fArial|b0;门\\PM0921}',
+        },
+      ],
+    } as unknown as DwgDatabase
+
+    const drawing = buildDrawing(database, { fileName: 't.dxf', fileType: 'DXF', parseMs: 1, notes: [] })
+
+    expect(drawing.entities).toHaveLength(1)
+    expect(drawing.stats.textCount).toBe(3)
+    expect(drawing.stats.skippedCount).toBe(0)
+
+    const first = drawing.texts[0]
+    expect(first.type).toBe('TEXT')
+    expect(first.text).toBe('M0921')
+    // halign = 0 取 startPoint，不能用 endPoint
+    expect(first.position).toEqual({ x: 10, y: 20 })
+    expect(first.height).toBe(200)
+
+    const second = drawing.texts[1]
+    // halign ≠ 0 取 endPoint
+    expect(second.position).toEqual({ x: 500, y: 600 })
+
+    const mtext = drawing.texts[2]
+    expect(mtext.type).toBe('MTEXT')
+    expect(mtext.text).toBe('门 M0921')
+    // 附着点 5（正中）时包围盒中心即插入点
+    expect(mtext.position).toEqual({ x: 1000, y: 1000 })
+
+    // 文字位置 1000 远大于几何范围 100，但包围盒只由几何决定
+    expect(drawing.bounds.maxX).toBe(100)
+    expect(drawing.bounds.maxY).toBe(0)
+  })
+
+  it('文字证据：INSERT 内 ATTRIB 继承块实例，TEXT 经过插入矩阵', () => {
+    const database = {
+      header: { INSUNITS: 4 },
+      tables: {
+        LAYER: { entries: [{ name: '0', colorIndex: 7, off: false, frozen: false }] },
+        BLOCK_RECORD: {
+          entries: [
+            {
+              name: 'DOOR',
+              basePoint: { x: 0, y: 0, z: 0 },
+              entities: [
+                {
+                  type: 'TEXT',
+                  handle: 'BT1',
+                  layer: '0',
+                  halign: 0,
+                  valign: 0,
+                  startPoint: { x: 100, y: 50 },
+                  endPoint: { x: 0, y: 0 },
+                  text: '门牌',
+                  textHeight: 150,
+                  rotation: 0,
+                },
+              ],
+            },
+          ],
+        },
+      },
+      entities: [
+        {
+          type: 'INSERT',
+          handle: 'I1',
+          layer: 'DOOR',
+          name: 'DOOR',
+          insertionPoint: { x: 1000, y: 2000, z: 0 },
+          rotation: 0,
+          xScale: 2,
+          yScale: 2,
+          zScale: 1,
+          columnCount: 1,
+          rowCount: 1,
+          columnSpacing: 0,
+          rowSpacing: 0,
+          attribs: [
+            {
+              type: 'ATTRIB',
+              handle: 'A1',
+              layer: '0',
+              tag: '编号',
+              text: {
+                text: 'M0921',
+                halign: 0,
+                valign: 0,
+                startPoint: { x: 1050, y: 2050 },
+                endPoint: { x: 0, y: 0 },
+                textHeight: 200,
+                rotation: 0,
+              },
+            },
+          ],
+        },
+      ],
+    } as unknown as DwgDatabase
+
+    const drawing = buildDrawing(database, { fileName: 't.dxf', fileType: 'DXF', parseMs: 1, notes: [] })
+
+    expect(drawing.texts).toHaveLength(2)
+    const blockText = drawing.texts.find((item) => item.text === '门牌')
+    expect(blockText?.blockName).toBe('DOOR')
+    expect(blockText?.blockInstance).toEqual(expect.any(Number))
+    // 块内 (100,50) 经缩放 2、平移 (1000,2000) → (1200,2100)
+    expect(blockText?.position).toEqual({ x: 1200, y: 2100 })
+    expect(blockText?.height).toBe(300)
+
+    const attrib = drawing.texts.find((item) => item.text === 'M0921')
+    expect(attrib?.type).toBe('ATTRIB')
+    expect(attrib?.tag).toBe('编号')
+    expect(attrib?.blockName).toBe('DOOR')
+    // ATTRIB 坐标已在插入点所在坐标系，不再叠加块缩放
+    expect(attrib?.position).toEqual({ x: 1050, y: 2050 })
+    expect(attrib?.blockInstance).toBe(blockText?.blockInstance)
+    // 文字不应产生几何实体
+    expect(drawing.entities).toHaveLength(0)
+  })
+
+  it('文字证据：DIMENSION 计算实测距离，显式文本优先', () => {
+    const database = {
+      header: { INSUNITS: 4 },
+      tables: {
+        LAYER: { entries: [{ name: '0', colorIndex: 7, off: false, frozen: false }] },
+        BLOCK_RECORD: { entries: [] },
+      },
+      entities: [
+        {
+          type: 'DIMENSION',
+          handle: 'D1',
+          layer: 'DIM',
+          subclassMarker: 'AcDbAlignedDimension',
+          dimensionType: 1,
+          subDefinitionPoint1: { x: 0, y: 0, z: 0 },
+          subDefinitionPoint2: { x: 3000, y: 0, z: 0 },
+          rotationAngle: 0,
+          textPoint: { x: 1500, y: 100 },
+          text: '3000',
+        },
+        {
+          type: 'DIMENSION',
+          handle: 'D2',
+          layer: 'DIM',
+          subclassMarker: 'AcDbRotatedDimension',
+          dimensionType: 0,
+          subDefinitionPoint1: { x: 0, y: 0, z: 0 },
+          subDefinitionPoint2: { x: 900, y: 2100, z: 0 },
+          rotationAngle: 0,
+          textPoint: { x: 450, y: 100 },
+          text: '<>',
+          measurement: 900,
+        },
+      ],
+    } as unknown as DwgDatabase
+
+    const drawing = buildDrawing(database, { fileName: 'd.dxf', fileType: 'DXF', parseMs: 1, notes: [] })
+
+    expect(drawing.texts).toHaveLength(2)
+    expect(drawing.texts[0].type).toBe('DIMENSION')
+    expect(drawing.texts[0].text).toBe('3000')
+    expect(drawing.texts[0].measurement).toBeCloseTo(3000, 6)
+    // Rotated 尺寸按 rotationAngle(0) 投影，取水平分量 900
+    expect(drawing.texts[1].measurement).toBeCloseTo(900, 6)
+    expect(drawing.texts[1].text).toBe('900')
+    expect(drawing.stats.skippedCount).toBe(0)
+  })
 })
 
 describe('glTF 导出', () => {
@@ -1555,6 +1801,33 @@ describe('整栋导出', () => {
     }
     expect(Math.min(...values)).toBeCloseTo(0, 6)
     expect(Math.max(...values)).toBeCloseTo(6 + 2.85, 6)
+  })
+
+  it('整栋只有白膜墙时也能导出 GLB，不留空墙体节点', () => {
+    const params = normalizeBuildingParams({
+      floorCount: 1,
+      floorSpacing: 3,
+      wallHeight: 2.8,
+      slabThickness: 0.2,
+    })
+    const empty = buildWallGeometry([], { height: 2.8, miterLimit: 4 }, 0.001)
+    const massing = buildCurtainWallGeometry(
+      [
+        { a: { x: 0, y: 0 }, b: { x: 5000, y: 0 } },
+        { a: { x: 5000, y: 0 }, b: { x: 5000, y: 4000 } },
+      ],
+      0.001,
+      { height: 2.8, plain: true, massingKind: 'exterior' },
+    )
+    const { scene } = buildBuildingExportScene(
+      [{ walls: empty, curtain: massing }],
+      params,
+      options,
+    )
+    expect(scene.getObjectByName('walls')).toBeUndefined()
+    const massingMesh = scene.getObjectByName('curtain-massing')
+    expect(massingMesh).not.toBeNull()
+    expect((massingMesh as THREE.Mesh).geometry.getAttribute('position').count).toBeGreaterThan(0)
   })
 
   it('门窗构件并入导出网格，并按楼层标高烘焙', () => {
@@ -2545,13 +2818,13 @@ describe('门窗识别与墙体开洞', () => {
 })
 
 describe('图层角色解析', () => {
-  it('未勾选墙体的门图层仍然参与洞口识别', () => {
+  it('未勾选墙体的门图层不参与识别与生成', () => {
     const roles = resolveLayerRoles({
       wallLayers: ['A-WALL'],
       openingKinds: { 'A-DOOR': 'door', 'A-WALL': 'window' },
     })
-    // 门图层没有墙厚、不会勾选成墙体图层，但必须保留「门」角色，否则不会生成门模型
-    expect(roles['A-DOOR']).toBe('door')
+    // 勾选是生成的前提：未勾选的图层即使下拉显示自动预判的「门」也不产出构件
+    expect(roles['A-DOOR']).toBeUndefined()
     // 勾选的墙体图层标「窗」仍按嵌墙窗处理，不受影响
     expect(roles['A-WALL']).toBe('window')
   })
@@ -3696,5 +3969,167 @@ describe('编辑态对象键', () => {
       start: { x: 0, y: 0 },
       end: { x: 1000, y: 0 },
     })).not.toBe(key)
+  })
+})
+
+describe('平面实例识别', () => {
+  function makeDrawingWithInstances(): CadDrawing {
+    const entities: CadEntity[] = []
+    const texts: CadTextEntity[] = []
+    const offsets = [
+      { x: 0, y: 0 },
+      { x: 200_000, y: 0 },
+      { x: 0, y: 200_000 },
+    ]
+    offsets.forEach((offset, index) => {
+      entities.push({
+        id: `plan-${index}`,
+        type: 'LWPOLYLINE',
+        layer: 'WALL',
+        color: 0xffffff,
+        primitives: [
+          {
+            kind: 'polyline',
+            closed: true,
+            points: [
+              { x: offset.x, y: offset.y },
+              { x: offset.x + 20_000, y: offset.y },
+              { x: offset.x + 20_000, y: offset.y + 10_000 },
+              { x: offset.x, y: offset.y + 10_000 },
+            ],
+          },
+        ],
+      })
+      const titles = ['图纸编号', '图幅', '制图项目']
+      titles.forEach((title, titleIndex) => {
+        texts.push({
+          id: `title-${index}-${titleIndex}`,
+          type: 'TEXT',
+          layer: 'TITLE',
+          text: title,
+          position: { x: offset.x + titleIndex * 2000, y: offset.y },
+          height: 300,
+          rotation: 0,
+        })
+      })
+    })
+    // 远离主体的碎片，超过单实例归属半径，不应被任何实例吸收
+    entities.push({
+      id: 'far',
+      type: 'LINE',
+      layer: 'WALL',
+      color: 0xffffff,
+      primitives: [{ kind: 'polyline', closed: false, points: [{ x: 5_000_000, y: 5_000_000 }, { x: 5_001_000, y: 5_000_000 }] }],
+    })
+    return {
+      fileName: 'instances.dxf',
+      fileType: 'DXF',
+      unitScale: 0.001,
+      insUnits: 4,
+      bounds: { minX: 0, minY: 0, maxX: 5_001_000, maxY: 5_000_000 },
+      focusBounds: { minX: 0, minY: 0, maxX: 220_000, maxY: 210_000 },
+      layers: [{ name: 'WALL', color: 0xffffff, colorSource: 'palette', entityCount: 4, off: false, frozen: false }],
+      entities,
+      texts,
+      stats: {
+        topLevelCount: entities.length,
+        renderableCount: entities.length,
+        expandedCount: 0,
+        skippedCount: 0,
+        textCount: texts.length,
+        parseMs: 1,
+      },
+      notes: [],
+    }
+  }
+
+  it('按标题栏位置识别多个实例，并排除远处碎片', () => {
+    const drawing = makeDrawingWithInstances()
+    const instances = detectPlanInstances(drawing)
+    expect(instances).toHaveLength(3)
+    expect(instances.every((item) => item.entityCount === 1)).toBe(true)
+    expect(instances.every((item) => item.textCount === 3)).toBe(true)
+  })
+
+  it('保留指定实例时只保留该实例的实体、文字与图层计数', () => {
+    const drawing = makeDrawingWithInstances()
+    const instances = detectPlanInstances(drawing)
+    const origin = instances.find((item) => item.anchor.x === 0 && item.anchor.y === 0)
+    expect(origin).toBeDefined()
+    const subset = extractPlanInstance(drawing, origin!)
+    expect(subset.entities).toHaveLength(1)
+    expect(subset.entities[0].id).toBe('plan-0')
+    expect(subset.texts).toHaveLength(3)
+    expect(subset.layers[0].entityCount).toBe(1)
+    expect(subset.bounds.maxX).toBeLessThan(100_000)
+    expect(subset.notes.some((note) => note.includes('已仅保留平面实例'))).toBe(true)
+    // 原 drawing 不被修改
+    expect(drawing.entities).toHaveLength(4)
+  })
+})
+
+describe('Worker 传输紧凑化', () => {
+  it('顶点压成 Float64Array，解码后坐标与图元完全一致', () => {
+    const source = makeDrawing([
+      {
+        id: 'wall',
+        type: 'LWPOLYLINE',
+        layer: 'WALL',
+        color: 0xffffff,
+        blockName: 'DOOR',
+        blockInstance: 3,
+        primitives: [
+          {
+            kind: 'polyline',
+            closed: true,
+            points: [
+              { x: 4_367_252.123, y: 500_000.456 },
+              { x: 4_367_452.789, y: 500_000.456 },
+              { x: 4_367_452.789, y: 500_200.001 },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'fill',
+        type: 'HATCH',
+        layer: 'FILL',
+        color: 0x00ff00,
+        primitives: [
+          {
+            kind: 'fill',
+            loops: [
+              [
+                { x: 1, y: 2 },
+                { x: 3, y: 2 },
+                { x: 3, y: 4 },
+              ],
+              [
+                { x: 1.5, y: 2.5 },
+                { x: 2, y: 2.5 },
+                { x: 2, y: 3 },
+              ],
+            ],
+          },
+        ],
+      },
+    ])
+
+    const { wire, transfer } = encodeDrawing(source)
+    expect(wire.points).toBeInstanceOf(Float64Array)
+    // 3 + 3 + 3 个点，每个点存 x / y 两个分量
+    expect(wire.points.length).toBe(18)
+    expect(transfer).toHaveLength(1)
+    expect(transfer[0]).toBe(wire.points.buffer)
+
+    const decoded = decodeDrawing(wire)
+    expect(decoded.entities).toHaveLength(2)
+    // Float64 保留 4.3e6 量级的毫米精度
+    expect(decoded.entities[0].primitives[0]).toEqual(source.entities[0].primitives[0])
+    expect(decoded.entities[1].primitives[0]).toEqual(source.entities[1].primitives[0])
+    expect(decoded.entities[0].blockName).toBe('DOOR')
+    expect(decoded.entities[0].blockInstance).toBe(3)
+    expect(decoded.bounds).toEqual(source.bounds)
+    expect(decoded.stats).toEqual(source.stats)
   })
 })

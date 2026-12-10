@@ -635,7 +635,10 @@ export function buildBuildingPackageGeoJson(input: BuildingExportInput): Buildin
   const hasWall = floors.some((floor) => floor.walls.segmentCount > 0 && floor.walls.positions.length > 0)
   // 白膜墙是室内墙的主力：整栋都没有实体墙时它们可以独自构成楼层几何
   const hasMassing = floors.some((floor) => (floor.curtain?.massingCenterlines.length ?? 0) > 0)
-  if (!hasWall && !hasMassing) throw new Error('没有可导出的墙体几何，请先生成楼层模型')
+  // 玻璃幕墙中心线也是可导出内容：只有幕墙的模型同样允许导出
+  const hasCurtain = floors.some((floor) => (floor.curtain?.centerlines.length ?? 0) > 0)
+  if (!hasWall && !hasMassing && !hasCurtain)
+    throw new Error('模型为空：没有可导出的墙体、幕墙或楼板几何，请先生成楼层模型')
   if (!(params.floorSpacing > 0)) throw new Error(`层间距必须为正数：${params.floorSpacing}`)
 
   const bounds = collectBounds(floors)

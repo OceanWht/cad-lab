@@ -9,12 +9,15 @@
     "dev": "vite",
     "typecheck": "vue-tsc -p tsconfig.json --noEmit",
     "verify:materials": "node scripts/sync-material-kit.mjs --check",
+    "verify:materials:standalone": "node scripts/sync-material-kit.mjs --check --allow-missing-upstream",
     "sync:materials": "node scripts/sync-material-kit.mjs --update",
     "build": "npm run verify:materials && vue-tsc -p tsconfig.json --noEmit && vite build",
+    "build:standalone": "npm run verify:materials:standalone && vue-tsc -p tsconfig.json --noEmit && vite build",
     "build:only": "vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "eval:text": "node scripts/evaluate-text-evidence.mjs"
   },
   "dependencies": {
     "@mlightcad/libredwg-web": "^0.8.6",

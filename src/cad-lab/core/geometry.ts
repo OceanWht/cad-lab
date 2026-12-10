@@ -230,21 +230,75 @@ export function boundsOfPoints(points: CadPoint[]): CadBounds | null {
 }
 
 /**
- * 剔除离群点后的主体包围盒（2% ~ 98% 分位）。
- * 图纸里常有远离主体的图块（例如 4.7km 外的构件），
- * 直接用全量包围盒会导致初始视图缩放得极小。
+ * 在单轴排序值中找主体区间：反复裁掉被大空隙隔开的少数端簇。
+ *
+ * 真实图纸常见「主体 + 少量远离的图块」结构（例如主楼在 x≈4.3e6，
+ * 另有几个构件落在 x≈-4.9e6 / 12e6）。单纯用分位数无法剔除成簇离群点，
+ * 这里按「最大空隙 + 少数端」判断：只有分隔空隙超过当前跨度 12%、
+ * 且端簇点数不足另一侧一半时才裁掉，避免误切正常的多段分布。
+ */
+function mainAxisRange(sorted: number[]): { min: number; max: number } {
+  let lo = 0
+  let hi = sorted.length - 1
+  for (let guard = 0; guard < 8 && hi - lo > 16; guard += 1) {
+    const span = sorted[hi] - sorted[lo]
+    if (!(span > 0)) break
+    let gapIndex = -1
+    let gap = 0
+    for (let i = lo; i < hi; i += 1) {
+      const size = sorted[i + 1] - sorted[i]
+      if (size > gap) {
+        gap = size
+        gapIndex = i
+      }
+    }
+    if (gapIndex < 0 || gap < span * 0.12) break
+    const leftCount = gapIndex - lo + 1
+    const rightCount = hi - gapIndex
+    if (leftCount <= rightCount * 0.5) lo = gapIndex + 1
+    else if (rightCount <= leftCount * 0.5) hi = gapIndex
+    else break
+  }
+  return { min: sorted[lo], max: sorted[hi] }
+}
+
+/**
+ * 计算初始视图用的主体包围盒。
+ *
+ * 先按空隙裁掉成簇离群点，再在剩余主体内取 5% ~ 95% 分位，
+ * 避免标题栏、场地绿化、远处图块把视图缩放得极小（表现为「解析后视图空白」）。
  */
 export function robustBoundsOfPoints(points: CadPoint[]): CadBounds | null {
   if (points.length === 0) return null
   const xs = points.map((p) => p.x).sort((a, b) => a - b)
   const ys = points.map((p) => p.y).sort((a, b) => a - b)
-  const low = Math.floor((xs.length - 1) * 0.02)
-  const high = Math.ceil((xs.length - 1) * 0.98)
+  const xRange = mainAxisRange(xs)
+  const yRange = mainAxisRange(ys)
+  const trimmed =
+    xRange.min > xs[0] ||
+    xRange.max < xs[xs.length - 1] ||
+    yRange.min > ys[0] ||
+    yRange.max < ys[ys.length - 1]
+  if (!trimmed) {
+    const low = Math.floor((xs.length - 1) * 0.05)
+    const high = Math.ceil((xs.length - 1) * 0.95)
+    return { minX: xs[low], minY: ys[low], maxX: xs[high], maxY: ys[high] }
+  }
+  const inBand = points.filter(
+    (p) => p.x >= xRange.min && p.x <= xRange.max && p.y >= yRange.min && p.y <= yRange.max,
+  )
+  if (inBand.length < 32) {
+    return { minX: xRange.min, minY: yRange.min, maxX: xRange.max, maxY: yRange.max }
+  }
+  const bandX = inBand.map((p) => p.x).sort((a, b) => a - b)
+  const bandY = inBand.map((p) => p.y).sort((a, b) => a - b)
+  const low = Math.floor((bandX.length - 1) * 0.05)
+  const high = Math.ceil((bandX.length - 1) * 0.95)
   return {
-    minX: xs[low],
-    minY: ys[low],
-    maxX: xs[high],
-    maxY: ys[high],
+    minX: bandX[low],
+    minY: bandY[low],
+    maxX: bandX[high],
+    maxY: bandY[high],
   }
 }
 

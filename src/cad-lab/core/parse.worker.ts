@@ -6,13 +6,14 @@
 
 import { Dwg_File_Type, LibreDwg } from '@mlightcad/libredwg-web'
 import { buildDrawing } from './buildDrawing'
+import { encodeDrawing, type CadParseWireResponse } from './drawingWire'
 import { normalizeDxfBytes } from './dxfNormalize'
-import type { CadParseRequest, CadParseResponse } from './types'
+import type { CadParseRequest } from './types'
 
 /** Worker 作用域的最小类型声明，避免引入 webworker lib 影响主工程 tsconfig */
 interface CadWorkerScope {
   onmessage: ((event: MessageEvent<CadParseRequest>) => void) | null
-  postMessage: (message: CadParseResponse) => void
+  postMessage: (message: CadParseWireResponse, transfer?: Transferable[]) => void
 }
 
 const scope = self as unknown as CadWorkerScope
@@ -63,7 +64,9 @@ async function handleRequest(request: CadParseRequest): Promise<void> {
       parseMs: Math.round(performance.now() - started),
       notes,
     })
-    scope.postMessage({ id: request.id, ok: true, drawing })
+    // 顶点压缩为 Float64Array，Transferable 零拷贝移交给主线程
+    const { wire, transfer } = encodeDrawing(drawing)
+    scope.postMessage({ id: request.id, ok: true, drawing: wire }, transfer)
   } catch (error) {
     scope.postMessage({ id: request.id, ok: false, error: errorMessage(error) })
   }
